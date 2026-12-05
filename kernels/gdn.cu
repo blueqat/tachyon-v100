@@ -22,6 +22,9 @@ constexpr int CS = 64;   // 塊の長さ
 __device__ __forceinline__ float silu(float x) { return x / (1.f + expf(-x)); }
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float softplus(float x) { return x > 20.f ? x : log1pf(expf(x)); }
+// 出口のゲート: 0 = silu(z)（Qwen3.5/3.6・3.8）、1 = sigmoid(z)（Qwen4 の output_gate_type "sigmoid"）。infer_gdn_set_gate で決める
+__constant__ int k_gate_sig = 0;
+__device__ __forceinline__ float zgate(float z) { return k_gate_sig ? sigm(z) : silu(z); }
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -180,8 +183,8 @@ __global__ void __launch_bounds__(DEC_NT) decode_kernel(
             const float4 ov = ld4(&o_s[t & 1][lane * 4]);
             const float rs = rsqrtf(warp_sum(dot4(ov, ov)) / D + eps);
             st4(y + bt * y_ld + h * D + lane * 4,
-                make_float4(ov.x * rs * nw.x * silu(zv.x), ov.y * rs * nw.y * silu(zv.y),
-                            ov.z * rs * nw.z * silu(zv.z), ov.w * rs * nw.w * silu(zv.w)));
+                make_float4(ov.x * rs * nw.x * zgate(zv.x), ov.y * rs * nw.y * zgate(zv.y),
+                            ov.z * rs * nw.z * zgate(zv.z), ov.w * rs * nw.w * zgate(zv.w)));
         }
     }
     float* Mo = state + (int64_t(slots_out ? slots_out[b] : slot) * Hv + h) * D * D;
@@ -280,8 +283,8 @@ __global__ void __launch_bounds__(256) norm_kernel(float* __restrict__ y, int64_
     float* yp = y + int64_t(bt) * y_ld + h * D + lane * 4;
     const float4 ov = ld4(yp), zv = ld4(z + int64_t(bt) * z_ld + h * D + lane * 4), nw = ld4(norm_w + lane * 4);
     const float rs = rsqrtf(warp_sum(dot4(ov, ov)) / D + eps);
-    st4(yp, make_float4(ov.x * rs * nw.x * silu(zv.x), ov.y * rs * nw.y * silu(zv.y), ov.z * rs * nw.z * silu(zv.z),
-                        ov.w * rs * nw.w * silu(zv.w)));
+    st4(yp, make_float4(ov.x * rs * nw.x * zgate(zv.x), ov.y * rs * nw.y * zgate(zv.y), ov.z * rs * nw.z * zgate(zv.z),
+                        ov.w * rs * nw.w * zgate(zv.w)));
 }
 
 // ---- プレフィル 1: 塊の中（塊どうしは並べて計算できる） ----
@@ -622,7 +625,7 @@ __global__ void __launch_bounds__(256, 2) out_kernel(const float* __restrict__ w
             const float zv[8] = {za.x, za.y, za.z, za.w, zb.x, zb.y, zb.z, zb.w};
             float r[8];
 #pragma unroll
-            for (int q = 0; q < 8; ++q) r[q] = acc[u][q] * rs * wv[q] * silu(zv[q]);
+            for (int q = 0; q < 8; ++q) r[q] = acc[u][q] * rs * wv[q] * zgate(zv[q]);
             float* yp = y + bt * y_ld + h * D + cg * 8;
             st4(yp, make_float4(r[0], r[1], r[2], r[3]));
             st4(yp + 4, make_float4(r[4], r[5], r[6], r[7]));
@@ -638,6 +641,9 @@ int64_t ws_floats(int B, int T, int Hv) {
 }  // namespace
 
 extern "C" {
+
+// GDN の出口のゲートを決める（1 = sigmoid・0 = silu）。モデルを読むときに 1 回
+int infer_gdn_set_gate(int sig) { return int(cudaMemcpyToSymbol(k_gate_sig, &sig, sizeof(int))); }
 
 // 戻り値: 0 = 成功、-2 = 大きさが合わない、それ以外は cudaError
 int infer_gdn_conv(const float* x, int64_t x_ld, float* conv_s, const int* slots, const int* slots_out, const int* n_valid,

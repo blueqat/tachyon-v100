@@ -21,6 +21,8 @@ mod decode;
 pub use decode::DecodeStats;
 mod spec_target;
 pub use spec_target::ModelTarget;
+pub mod qwen4;
+pub use qwen4::Q4Cfg;
 
 mod kffi {
     use crate::cuda::ffi::Stream;
@@ -114,6 +116,8 @@ pub struct Config {
     /// 層の繰り返しと mHC（SenseNova-Loop・arch sensenova_loop）。None なら層は 1 回ずつ。
     /// Some のとき n_layer は「実行の数」（56）で、層 il の重みは物理の層 phys(il) のもの。KV・GDN の状態は実行ごとに別
     pub lp: Option<LoopCfg>,
+    /// Qwen4（arch qwen4moe）: hyper-connections・PLE・QSA（src/model/qwen4.rs）
+    pub q4: Option<Q4Cfg>,
 }
 
 /// SenseNova-Loop の形（GGUF の sensenova_loop.loop.*・mhc.*）。実行の順 = 0..start、start..end を count 回、end..n_phys。
@@ -225,10 +229,11 @@ pub struct MoeCfg {
 
 impl Config {
     pub fn from_gguf(m: &gguf::Model) -> Result<Config, String> {
-        let is_moe = match m.arch() {
-            "qwen35" | "sensenova_loop" => false,
-            "qwen35moe" => true,
-            a => return Err(format!("arch が qwen35・qwen35moe・sensenova_loop ではない: {a}")),
+        let (is_moe, is_q4) = match m.arch() {
+            "qwen35" | "sensenova_loop" => (false, false),
+            "qwen35moe" => (true, false),
+            "qwen4moe" => (true, true),
+            a => return Err(format!("arch が qwen35・qwen35moe・sensenova_loop・qwen4moe ではない: {a}")),
         };
         let u = |k: &str| m.hp_u32(k).map(|v| v as usize).ok_or_else(|| format!("{}.{k} が無い", m.arch()));
         let n_all = u("block_count")?;
@@ -252,6 +257,7 @@ impl Config {
             // MoE は共有の専門家の幅（密な FFN の作業場をそのまま共有の専門家に使う）
             d_ff: if is_moe { u("expert_shared_feed_forward_length")? } else { u("feed_forward_length")? },
             moe,
+            q4: if is_q4 { Some(Q4Cfg::from_gguf(m)?) } else { None },
             vocab: m.tensor("output.weight").n_rows(),
             eps,
             interval: u("full_attention_interval")?,
@@ -398,6 +404,8 @@ pub struct LayerW {
     pub moe: Option<MoeW>,
     /// mHC の層（SenseNova-Loop の 4..28）: Attention の前・FFN の前の振り分け
     pub hc: Option<HcW>,
+    /// Qwen4 の層の重み（ゲートつき残差・PLE・QSA の索引）
+    pub q4: Option<qwen4::Q4LayerW>,
 }
 
 /// mHC の振り分けの重み（f32 [8][2d] と [8]。量子化しない）
@@ -549,9 +557,53 @@ struct Pool {
     /// 頁を列に配るか（M3）。false なら列 slot は頁 slot·n_pages.. を最初から持つ（前と同じ並び）
     paged: bool,
     free: std::cell::RefCell<Vec<u32>>,
+    /// Qwen4 の PLE の畳み込みの状態 [slot][G·d][9] f32（PLE の層を載せていなければ 0 の長さ）
+    ple_len: usize,
+    /// GDN の層の本当の数（n_gdn は PLE の状態の分を足した置き場の幅）
+    n_gdn_real: usize,
+    ple_eos: u32,
+    /// Qwen4 の QSA の索引の置き場: 生の k [Attention の層][頁][64][idx_d] f16・4 語の塊の k [Attention の層][頁][16][idx_d] f16
+    ikr: DevBuf,
+    ikc: DevBuf,
+    ikr_page: usize,
+    ikc_page: usize,
+    /// q4-offload: 生の k の輪（列ごと）の 4 語の塊の数（0 = 輪にしない・前と同じ頁ごとの置き場）・1 塊の行の数（Attention の層 × 4）・1 行のバイト
+    ikr_r4: usize,
+    ikr_na4: usize,
+    ikr_rowb: usize,
 }
 
 static POOL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// q4-offload（12-04）: QSA の索引の生の k（`ikr`）を列ごとの輪にするか・その語数。
+/// 生の k を読むのは 4 語の塊の仕上げ（kernels/qsa.cu の group_kernel）だけで、読むのは「この forward の語 ＋ 前の未完成の塊の 3 語」。
+/// なので輪は「1 回の forward の行の最大 ＋ 4」語あれば足りる（1 語 2,560 B → 列ごとに数 MiB）。
+///   usize::MAX = 既定（輪にする・大きさは作業場の語数から）、0 = 輪にしない（前と同じ）、n = 少なくとも n 語
+static IKR_RING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// 1 回の forward の行の最大（作業場を作るときに大きい方を残す。輪の大きさの下限）
+static IKR_ROWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(GEMV_B_MAX);
+
+/// 生の k の輪の語数を決める（置き場を作る前に。None = 既定）。環境の TACHYON_IKR_RING（0 で切る）より強い
+pub fn set_ikr_ring(tokens: Option<usize>) {
+    IKR_RING.store(tokens.unwrap_or(usize::MAX), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 置き場を作るときの輪の 4 語の塊の数（0 = 輪にしない）
+fn ikr_ring_groups() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut v = IKR_RING.load(Relaxed);
+    if v == usize::MAX {
+        if let Some(e) = std::env::var("TACHYON_IKR_RING").ok().and_then(|x| x.parse::<usize>().ok()) {
+            v = e;
+        }
+    }
+    if v == 0 {
+        return 0;
+    }
+    let need = IKR_ROWS.load(Relaxed) + 4;
+    let t = if v == usize::MAX { need } else { v.max(need) };
+    t.div_ceil(attn::PAGE) * attn::PAGE / 4
+}
 
 /// 1 本の列（会話）の状態。置き場は Pool の slot 番目
 /// プロンプトの中の画像の行（位置 start から n = nx·ny 語。行の埋め込みは emb [n][d] の f32 の GPU の行）。
@@ -586,6 +638,10 @@ pub struct Seq {
     pool: std::rc::Rc<Pool>,
     /// 頁表（位置 p は頁 pages[p / 64] の p % 64 行目）
     pages: Vec<u32>,
+    /// Qwen4 の PLE: 次の位置の前の 2 語 [p−2, p−1]（頭では EOS・EOS）
+    pub ple_prev: [u32; 2],
+    /// Qwen4 の PLE: 確かめで流した語（確定で受け取った分だけ ple_prev を進める）
+    pub ple_pend: Vec<u32>,
 }
 
 impl Seq {
@@ -620,6 +676,20 @@ impl Seq {
             None => n * n_pages,
         };
         let (state_len, conv_len) = (cfg.gdn.state_len(), cfg.gdn.conv_state_len());
+        let ple_len = match cfg.q4 {
+            Some(q) if layers.contains(&q.ple_layer) => q.g * cfg.d * q.ple_state(),
+            _ => 0,
+        };
+        // Qwen4 の PLE の畳み込みの状態（8192×9 f32 = 288KiB）は GDN の状態の置き場の後ろ（GDN の層の数えに 1 つ足した「層」・1 層 2MiB）に置く:
+        // 列の状態（GDN・conv・PLE）が列ごとに続いた 2 つの置き場になり、頭の控え（GPU・RAM の段）がそのまま写せる
+        let n_gdn_real = n_gdn;
+        assert!(ple_len <= state_len, "PLE の状態が GDN の 1 層の状態より大きい");
+        let n_gdn = n_gdn + usize::from(ple_len > 0);
+        // 生の k の輪（Qwen4 の QSA・4 語の塊が 4 語ずつ揃う＝塊の行は輪の中で続く）
+        let r4 = match cfg.q4 {
+            Some(q) if n_attn > 0 && q.idx_cr == 4 => ikr_ring_groups(),
+            _ => 0,
+        };
         let pool = std::rc::Rc::new(Pool {
             id: POOL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             n_slots: n,
@@ -641,7 +711,20 @@ impl Seq {
             total_pages,
             paged: total.is_some(),
             free: std::cell::RefCell::new(if total.is_some() { (0..total_pages as u32).rev().collect() } else { vec![] }),
+            ple_len,
+            n_gdn_real,
+            ple_eos: cfg.q4.map_or(0, |q| q.ple_eos),
+            ikr: DevBuf::new(cfg.q4.map_or(1, |q| {
+                if r4 > 0 { n * r4 * n_attn.max(1) * 4 * q.idx_d * 2 } else { total_pages * n_attn.max(1) * attn::PAGE * q.idx_d * 2 }
+            })),
+            ikc: DevBuf::new(cfg.q4.map_or(1, |q| total_pages * n_attn.max(1) * (attn::PAGE / q.idx_cr) * q.idx_d * 2)),
+            ikr_page: cfg.q4.map_or(0, |q| attn::PAGE * q.idx_d * 2),
+            ikc_page: cfg.q4.map_or(0, |q| (attn::PAGE / q.idx_cr) * q.idx_d * 2),
+            ikr_r4: r4,
+            ikr_na4: n_attn.max(1) * 4,
+            ikr_rowb: cfg.q4.map_or(0, |q| q.idx_d * 2),
         });
+        let eos = cfg.q4.map_or(0, |q| q.ple_eos);
         let v: Vec<Seq> = (0..n)
             .map(|slot| Seq {
                 pos: 0,
@@ -649,6 +732,8 @@ impl Seq {
                 max_ctx: n_pages * attn::PAGE,
                 n_pages,
                 slot,
+                ple_prev: [eos, eos],
+                ple_pend: vec![],
                 pool: pool.clone(),
                 pages: if total.is_some() { vec![] } else { ((slot * n_pages) as u32..((slot + 1) * n_pages) as u32).collect() },
             })
@@ -656,6 +741,17 @@ impl Seq {
         zero(pool.state.ptr, pool.state.len);
         zero(pool.conv.ptr, pool.conv.len);
         v
+    }
+    /// PLE の畳み込みの状態の頭（[G·d][9]。PLE の層が無ければ null）。conv の置き場の GDN の層の後ろ
+    pub(crate) fn ple_at(&self) -> *mut f32 {
+        let p = &self.pool;
+        if p.ple_len == 0 { null_mut() } else { self.state_at(p.n_gdn_real) }
+    }
+    /// PLE の n-gram の前の 2 語を、ここまでの語の列から置き直す（頭の控えから戻したとき）
+    pub fn set_ple_prev_from(&mut self, toks: &[u32]) {
+        let e = self.pool.ple_eos;
+        let n = toks.len();
+        self.ple_prev = [if n >= 2 { toks[n - 2] } else { e }, if n >= 1 { toks[n - 1] } else { e }];
     }
     /// GDN の層 gi（載せた中の何番目の GDN の層か）の状態の頭
     fn state_at(&self, gi: usize) -> *mut f32 {
@@ -674,6 +770,38 @@ impl Seq {
     fn vc_at(&self, ai: usize) -> *mut c_void {
         let p = &self.pool;
         at(&p.vc, ai * p.total_pages * p.page_bytes)
+    }
+    /// QSA の索引の置き場（Attention の層 ai）。輪なら層の頭（行は ikr_row で引く）
+    pub(crate) fn ikr_at(&self, ai: usize) -> *mut c_void {
+        let p = &self.pool;
+        if p.ikr_r4 > 0 { at(&p.ikr, ai * 4 * p.ikr_rowb) } else { at(&p.ikr, ai * p.total_pages * p.ikr_page) }
+    }
+    /// 生の k の輪の塊の数（0 = 輪にしない）・1 塊の行の数
+    pub(crate) fn ikr_ring(&self) -> (usize, usize) {
+        (self.pool.ikr_r4, self.pool.ikr_na4)
+    }
+    /// 位置 p の生の k の行（ikr_at の層の頭から・行 = 128 個の f16）。輪でなければ KV の行と同じ
+    pub(crate) fn ikr_row(&self, p: usize) -> i32 {
+        let pl = &self.pool;
+        if pl.ikr_r4 > 0 { (self.slot * pl.ikr_r4 * pl.ikr_na4 + (p / 4 % pl.ikr_r4) * pl.ikr_na4 + p % 4) as i32 } else { self.kv_row(p) }
+    }
+    /// この列の輪の頭の行（group_kernel の rb）
+    pub(crate) fn ikr_base(&self) -> i32 {
+        (self.slot * self.pool.ikr_r4 * self.pool.ikr_na4) as i32
+    }
+    /// 輪のとき: 位置 pos の 4 語の塊（全部の層の生の k・4 語）の置き場。頭の控え（GPU・RAM の段）が、pos で切った列の
+    /// まだ完成していない塊（4·⌊pos/4⌋ .. pos−1）を写す・戻すのに使う。輪でなければ None（生の k は頁ごとに写る）
+    pub fn kr_tail_span(&self, pos: usize) -> Option<(*mut u8, usize)> {
+        let p = &self.pool;
+        if p.ikr_r4 == 0 {
+            return None;
+        }
+        let row = self.slot * p.ikr_r4 * p.ikr_na4 + (pos / 4 % p.ikr_r4) * p.ikr_na4;
+        Some((at::<u8>(&p.ikr, row * p.ikr_rowb), p.ikr_na4 * p.ikr_rowb))
+    }
+    pub(crate) fn ikc_at(&self, ai: usize) -> *mut c_void {
+        let p = &self.pool;
+        at(&p.ikc, ai * p.total_pages * p.ikc_page)
     }
     /// int8 の KV の係数の頭（fp16 なら null）
     fn ks_at(&self, ai: usize) -> *mut f32 {
@@ -790,6 +918,13 @@ impl Seq {
                 v.push((at::<u8>(&p.ks, so), p.scale_bytes));
                 v.push((at::<u8>(&p.vs, so), p.scale_bytes));
             }
+            // Qwen4 の QSA の索引（生の k・4 語の塊の k）も頁ごと（生の k が輪なら、塊の k だけ。輪の分は kr_tail_span）
+            if p.ikr_page > 0 {
+                if p.ikr_r4 == 0 {
+                    v.push((at::<u8>(&p.ikr, (ai * p.total_pages + page as usize) * p.ikr_page), p.ikr_page));
+                }
+                v.push((at::<u8>(&p.ikc, (ai * p.total_pages + page as usize) * p.ikc_page), p.ikc_page));
+            }
         }
         v
     }
@@ -806,8 +941,12 @@ impl Seq {
     /// 列の頭に戻す（GDN の状態と conv の状態を 0 に。KV は位置で上書きされるのでそのまま）
     pub fn reset(&mut self) {
         self.zero_state();
+        self.ple_prev = [self.ple_prev_eos(); 2];
         self.pos = 0;
         self.media.clear();
+    }
+    fn ple_prev_eos(&self) -> u32 {
+        self.pool.ple_eos
     }
     /// 位置 i の RoPE の (t, h, w, e)
     pub fn rope_pos4(&self, i: usize) -> [i32; 4] {
@@ -833,7 +972,7 @@ impl Seq {
     /// この列の分の置き場（バイト）
     pub fn bytes(&self) -> usize {
         let p = &self.pool;
-        (p.state.len + p.conv.len + p.kc.len + p.vc.len + if p.kv8 { p.ks.len + p.vs.len } else { 0 }) / p.n_slots
+        (p.state.len + p.conv.len + p.kc.len + p.vc.len + if p.kv8 { p.ks.len + p.vs.len } else { 0 } + p.ikr.len + p.ikc.len) / p.n_slots
     }
 }
 
@@ -925,6 +1064,8 @@ struct Scratch {
     hc_a: DevBuf,
     hc_b: DevBuf,
     hc_rt: DevBuf,
+    /// Qwen4 の作業場（残差 4 本など）
+    q4: Option<qwen4::Q4Sc>,
 }
 
 fn moe_gemm_on() -> bool {
@@ -935,6 +1076,12 @@ fn moe_gemm_on() -> bool {
 fn moe_xl_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("TACHYON_MOE_XL").is_ok_and(|v| v == "1"))
+}
+
+fn moe_jobs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // 既定は切（2026-12-04: 確かめ T=3〜4 で速さは同じ・GEMV の組の形が変わり、確かめの行とデコードの行の下の桁が変わる＝僅差の語が入れ替わる）
+    *ON.get_or_init(|| std::env::var("TACHYON_MOE_JOBS").is_ok_and(|v| v == "1"))
 }
 
 fn moe_tokb() -> usize {
@@ -1005,6 +1152,8 @@ impl Scratch {
     }
     /// light: デコード・確かめだけの作業場（GEMM の道の置き場を取らない。M3 の別の流れ用）
     fn new_ex(cfg: &Config, tc: usize, light: bool) -> Scratch {
+        // 生の k の輪は 1 回の forward の行の最大＋4 語は要る（輪の置き場を作る前に）
+        IKR_ROWS.fetch_max(tc, std::sync::atomic::Ordering::Relaxed);
         let (d, ff, ao) = (cfg.d, cfg.d_ff, cfg.attn_out());
         let cc = cfg.gdn.conv_ch();
         let hv = cfg.gdn.hv;
@@ -1016,13 +1165,19 @@ impl Scratch {
             * 2
             + 4 * 256;
         // split-K の作業場: 残差に足す GEMM（k = 6144・17408 → n = d）の M ごとの最大（足りなければ GEMM は分けないだけ）
+        // Qwen4: ゲートつき残差の down（k = G·d → lowrank）も split-K で（出口の列が 256 と少なくブロックが SM を埋めない）
+        let q4s = cfg.q4.map(|q| (q.g * d, q.lowrank));
         let gws = [(ao, d), (ff, d)]
             .iter()
-            .flat_map(|&(k, n)| (1..=tc).map(move |m| unsafe { ffi::infer_gemm_ws_bytes(k as i32, n as i32, m as i32) }))
+            .copied()
+            .chain(q4s)
+            .flat_map(|(k, n)| (1..=tc).map(move |m| unsafe { ffi::infer_gemm_ws_bytes(k as i32, n as i32, m as i32) }))
             .max()
             .unwrap_or(0)
             .max(0) as usize;
         let gdn_ws = gdn::prefill_ws_bytes(&cfg.gdn, 1, tc);
+        // Qwen4 は fp16 に戻す道（--deq-gemm）を使わない: 置き場はゲートつき残差の down/up（fp16 [8192][256]・4MiB）だけ
+        let wdeq = if cfg.q4.is_some() && std::env::var("TACHYON_Q4_FULL_WDEQ").is_err() { cfg.q4.map_or(16, |q| q.g * d * q.lowrank * 2 + 4096) } else { wdeq };
         let (wdeq, gws, gdn_ws) = if light { (16, 0, 16) } else { (wdeq, gws, gdn_ws) };
         Scratch {
             tc,
@@ -1064,6 +1219,7 @@ impl Scratch {
             hc_a: DevBuf::new(if cfg.lp.is_some() { tc * d * 4 } else { 16 }),
             hc_b: DevBuf::new(if cfg.lp.is_some() { tc * d * 4 } else { 16 }),
             hc_rt: DevBuf::new(if cfg.lp.is_some() { tc * 8 * 4 } else { 16 }),
+            q4: cfg.q4.as_ref().map(|q| qwen4::Q4Sc::new(cfg, q, tc)),
         }
     }
     fn bytes(&self) -> usize {
@@ -1076,6 +1232,7 @@ impl Scratch {
         .map(|b| b.len)
         .sum::<usize>()
             + self.moe.as_ref().map_or(0, |m| m.bytes())
+            + self.q4.as_ref().map_or(0, |m| m.bytes())
     }
 }
 
@@ -1132,6 +1289,12 @@ pub struct Model {
     pos4_on: bool,
     /// 抜き取りの候補（GPU の上位 K。kernels/sample.cu）の置き場
     cand: CandBufs,
+    /// Qwen4 の最後の混ぜ・n-gram の表
+    q4m: Option<qwen4::Q4Model>,
+    /// Qwen4 の PLE の引いた行（手元の置き場）
+    ple_host: Vec<f32>,
+    /// Qwen4 の層の答え合わせ: 次の forward の入口の残差 R（[T][G·d]）
+    q4_h_in: Option<Vec<f32>>,
 }
 
 /// 抜き取りの候補の置き場（32 行・上位 CAND_K まで）
@@ -1231,6 +1394,7 @@ impl Model {
                     conv: ld.f32v(l.tensor("ssm_conv1d.weight")),
                 })
             };
+            let q4l = cfg.q4.map(|q| qwen4::load_layer(&mut ld, g, &q, il, cfg.is_attn(il)));
             let (gate, up, down, moe) = match cfg.moe {
                 None => (ld.mat(l.tensor("ffn_gate.weight")), ld.mat(l.tensor("ffn_up.weight")), ld.mat(l.tensor("ffn_down.weight")), None),
                 Some(mc) => {
@@ -1277,15 +1441,17 @@ impl Model {
                 }
                 _ => None,
             };
+            let q4 = q4l.is_some();
             let w = std::rc::Rc::new(LayerW {
-                attn_norm: ld.f32v(l.tensor("attn_norm.weight")),
-                post_norm: ld.f32v(l.tensor("post_attention_norm.weight")),
+                attn_norm: if q4 { DevBuf::new(16) } else { ld.f32v(l.tensor("attn_norm.weight")) },
+                post_norm: if q4 { DevBuf::new(16) } else { ld.f32v(l.tensor("post_attention_norm.weight")) },
                 mix,
                 gate,
                 up,
                 down,
                 moe,
                 hc,
+                q4: q4l,
             });
             by_blk.insert(blk, w.clone());
             layers.push(w);
@@ -1294,7 +1460,11 @@ impl Model {
             // 途中から載せるとき、mHC の 2 本の残差は入口の h からは作れない（mHC の最初の層か、その外から始める）
             assert!(range.start == 0 || !lp.is_mhc(range.start) || lp.mhc_first(range.start), "mHC の途中の層 {} からは載せられない", range.start);
         }
-        let out_norm = ld.f32v(g.tensor("output_norm.weight"));
+        let q4m = match cfg.q4 {
+            Some(q) => Some(qwen4::load_model(&mut ld, g, &q, &range)?),
+            None => None,
+        };
+        let out_norm = if cfg.q4.is_some() { DevBuf::new(16) } else { ld.f32v(g.tensor("output_norm.weight")) };
         let output = if full { Some(ld.mat(g.tensor("output.weight"))) } else { None };
         crate::cuda::sync();
         drop(ld.stage);
@@ -1317,11 +1487,35 @@ impl Model {
             mz: DevBuf::new(GEMV_B_MAX * 16),
             temps: DevBuf::new(GEMV_B_MAX * 4),
         };
-        Ok(Model { cfg, opt, layer0: range.start, layers, embd, embd_qt, out_norm, output, sc, st: S, sd: None, info, dec: None, spec: None, pos4_on: false, cand })
+        Ok(Model {
+            cfg,
+            opt,
+            layer0: range.start,
+            layers,
+            embd,
+            embd_qt,
+            out_norm,
+            output,
+            sc,
+            st: S,
+            sd: None,
+            info,
+            dec: None,
+            spec: None,
+            pos4_on: false,
+            cand,
+            q4m,
+            ple_host: vec![],
+            q4_h_in: None,
+        })
     }
 
     pub fn n_loaded(&self) -> usize {
         self.layers.len()
+    }
+    /// MTP に渡す本体の隠れの 1 行の幅（Qwen4 は混ぜる前の残差 4 本 = G·d、ほかは d）
+    pub fn hidden_width(&self) -> usize {
+        self.cfg.q4.map_or(self.cfg.d, |q| q.g * self.cfg.d)
     }
     pub fn has_head(&self) -> bool {
         self.output.is_some()
@@ -1539,7 +1733,26 @@ impl Model {
             "moe topk",
         );
         // 共有の専門家 → ms.sh [t][d]
-        if !grouped {
+        if !grouped && cfg.q4.is_some() {
+            // Qwen4: gate・up を 2 つの行列の GEMV で（g3 の swiglu の道は出口 512 行で 2 ブロックしか使わず遅い）→ SiLU·up → down
+            let (ts, ws) = ([l.gate.qt, l.up.qt], [l.gate.buf.ptr as *const c_void, l.up.buf.ptr as *const c_void]);
+            let (ns, ys) = ([sff as i32, sff as i32], [ms.yg.f32p(), ms.yu.f32p()]);
+            check(
+                unsafe { ffi::infer_g3_gemv_multi(2, ts.as_ptr(), ws.as_ptr(), ns.as_ptr(), ys.as_ptr(), d as i32, sc.xp_d.ptr, t as i32, 0, 0, s) },
+                "g3 gemv（共有の gate・up）",
+            );
+            if qwen4::hc_fuse() && sff % 256 == 0 {
+                // SiLU·up と down の x の下ごしらえを 1 本で（同じ数）
+                check(unsafe { qwen4::infer_q4_swiglu_prep(ms.yg.f32p(), ms.yu.f32p(), sff as i32, t as i32, ms.hp.ptr, s) }, "共有の swiglu＋xprep");
+            } else {
+                check(unsafe { kffi::infer_moe_swiglu(ms.yg.f32p(), ms.yu.f32p(), (t * sff) as i64, ms.hh.f32p(), s) }, "共有の swiglu");
+                check(unsafe { ffi::infer_g3_xprep(ms.hh.f32p(), sff as i32, t as i32, ms.hp.ptr, s) }, "共有の xprep");
+            }
+            check(
+                unsafe { ffi::infer_g3_gemv(l.down.qt, l.down.buf.ptr, sff as i32, d as i32, ms.hp.ptr, ms.sh.f32p(), t as i32, 0, 0, s) },
+                "g3 gemv（共有の down）",
+            );
+        } else if !grouped {
             check(
                 unsafe {
                     ffi::infer_g3_swiglu(l.gate.qt, l.gate.buf.ptr, l.up.qt, l.up.buf.ptr, d as i32, sff as i32, sc.xp_d.ptr, null_mut(), sc.xp_ff.ptr,
@@ -1622,7 +1835,20 @@ impl Model {
             return;
         }
         // 仕事の並び: デコードの形（行 = 語·k + 枠、x の行 = 語）か、専門家ごと（行は専門家の順、32 本ずつ）
-        let (xp_x, rx, je, n_jobs, bmax, rowmap): (*const c_void, usize, *const i32, usize, usize, *const i32) = if !grouped {
+        // Qwen4 の確かめ（2..=32 語）: 同じ専門家を選んだ語をまとめる（GPU の上で並べる。グラフに取れる）。TACHYON_MOE_JOBS=1 で入れる（既定は切）
+        let gpu_jobs = !grouped && t > 1 && cfg.q4.is_some() && moe_jobs_on();
+        if gpu_jobs {
+            check(
+                unsafe {
+                    qwen4::infer_moe_jobs(ms.ids.ptr.cast(), r as i32, kk as i32, ne as i32, ms.je.ptr.cast(), ms.jr0.ptr.cast(), ms.jcnt.ptr.cast(),
+                                          ms.xidx.ptr.cast(), ms.rowmap.ptr.cast(), s)
+                },
+                "moe jobs",
+            );
+        }
+        let (xp_x, rx, je, n_jobs, bmax, rowmap): (*const c_void, usize, *const i32, usize, usize, *const i32) = if gpu_jobs {
+            (sc.xp_d.ptr, t, ms.je.ptr.cast(), r, t, ms.rowmap.ptr.cast())
+        } else if !grouped {
             (sc.xp_d.ptr, t, ms.ids.ptr.cast(), r, 1, null())
         } else {
             self.xprep_s(sc.xa.f32p(), d, t, &ms.xpt, s);
@@ -1752,7 +1978,8 @@ impl Model {
     }
 
     /// 普通の Attention の層: h += attn_output(Attn(a))。位置・書く場所・頁表は forward が作業場に置いてある
-    fn attn_layer(&self, w: &AttnW, ai: usize, seq: &Seq, t: usize, path: Path, il: usize, dump: &mut Option<&mut Dump>) {
+    #[allow(clippy::too_many_arguments)]
+    fn attn_layer(&self, w: &AttnW, ai: usize, seq: &Seq, t: usize, path: Path, il: usize, dump: &mut Option<&mut Dump>, idx: Option<&qwen4::IdxW>) {
         let cfg = self.cfg;
         let (qw, kv, ao) = (cfg.q_full(), cfg.kv_dim(), cfg.attn_out());
         let pos0 = seq.pos;
@@ -1760,7 +1987,13 @@ impl Model {
         if path == Path::Gemv {
             self.xprep(sc.xa.f32p(), cfg.d, t, &sc.xp_d);
         }
-        self.mm_multi(&[&w.q, &w.k, &w.v], &[sc.qf.f32p(), sc.kk.f32p(), sc.vv.f32p()], t, path, &sc.xp_d, sc.x16.ptr);
+        match idx {
+            Some(iw) => {
+                let qs = sc.q4.as_ref().unwrap();
+                self.mm_multi(&[&w.q, &w.k, &w.v, &iw.qk], &[sc.qf.f32p(), sc.kk.f32p(), sc.vv.f32p(), qs.iqk.f32p()], t, path, &sc.xp_d, sc.x16.ptr)
+            }
+            None => self.mm_multi(&[&w.q, &w.k, &w.v], &[sc.qf.f32p(), sc.kk.f32p(), sc.vv.f32p()], t, path, &sc.xp_d, sc.x16.ptr),
+        }
         let mut r = RopeParams::new(&cfg.attn);
         r.q = sc.qf.f32p();
         r.k = sc.kk.f32p();
@@ -1781,6 +2014,31 @@ impl Model {
         r.kv8 = seq.kv8() as i32;
         r.n = t as i32;
         attn::rope(&r, self.st).unwrap_or_else(|e| panic!("層 {il}: {e}"));
+        // Qwen4: QSA の索引（q・k の置き場・塊の仕上げ）
+        let qa = idx.map(|iw| {
+            let qs = sc.q4.as_ref().unwrap();
+            let (r4, na4) = seq.ikr_ring();
+            let a = qwen4::QsaArgs {
+                t,
+                pos: sc.pos.ptr.cast(),
+                slot: if r4 > 0 { qs.krs.ptr.cast() } else { sc.slot.ptr.cast() },
+                bt: sc.bt.ptr.cast(),
+                bt_ld: seq.n_pages,
+                seq_of: null(),
+                p0: qs.gp.ptr.cast(),
+                nt: unsafe { qs.gp.ptr.cast::<i32>().add(1) },
+                n_seq: 1,
+                gnew: t / 4 + 2,
+                kr: seq.ikr_at(ai),
+                kc: seq.ikc_at(ai),
+                max_kv: pos0 + t,
+                rb: if r4 > 0 { unsafe { qs.gp.ptr.cast::<i32>().add(2) } } else { null() },
+                r4,
+                na4,
+            };
+            self.qsa_index(iw, sc, &a, self.st);
+            a
+        });
         let mut p = AttnParams::new(&cfg.attn);
         p.q = sc.q16.ptr;
         p.gate = unsafe { sc.qf.f32p().add(attn::D) };
@@ -1803,11 +2061,22 @@ impl Model {
         let gemm = path == Path::Gemm;
         p.out = if gemm { sc.o16.ptr } else { sc.y.ptr };
         p.out_f16 = gemm as i32;
-        let wsb = attn::ws_bytes(&p);
-        assert!(wsb <= sc.attn_ws.len, "Attention の作業場が足りない（{wsb}）");
-        p.ws = sc.attn_ws.f32p();
-        p.ws_bytes = sc.attn_ws.len as i64;
-        attn::attn(&p, self.st).unwrap_or_else(|e| panic!("層 {il}: {e}"));
+        if let Some(a) = qa.as_ref().filter(|_| self.qsa_needed(pos0 + t) && self.qsa_masked(t, pos0 + t)) {
+            // QSA をマスクつきの密な Attention で（選び方は同じ・Tensor Core）
+            let ld = self.qsa_mask(sc, a, self.st);
+            p.gmask = sc.q4.as_ref().unwrap().gmask.ptr.cast();
+            p.gmask_ld = ld as i32;
+        }
+        match qa {
+            Some(a) if self.qsa_needed(pos0 + t) && p.gmask.is_null() => self.qsa_attn(sc, &a, &p, 1, self.st),
+            _ => {
+                let wsb = attn::ws_bytes(&p);
+                assert!(wsb <= sc.attn_ws.len, "Attention の作業場が足りない（{wsb}）");
+                p.ws = sc.attn_ws.f32p();
+                p.ws_bytes = sc.attn_ws.len as i64;
+                attn::attn(&p, self.st).unwrap_or_else(|e| panic!("層 {il}: {e}"));
+            }
+        }
         if let Some(dp) = dump.as_deref_mut() {
             if dp.want(il) {
                 dp.put("Qcur_full", il, qw, d2h_f32(sc.qf.f32p(), t * qw));
@@ -1895,7 +2164,16 @@ impl Model {
         upload_i32(&self.sc.bt, &seq.page_table());
         upload_i32(&self.sc.qs, &[0, t as i32]);
         upload_i32(&self.sc.kl, &[(seq.pos + t) as i32]);
-        match h_in {
+        let h_in = match (h_in, self.cfg.q4) {
+            (Some(h), Some(_)) => {
+                self.q4_h_in = Some(h.to_vec());
+                None
+            }
+            (x, _) => x,
+        };
+        if self.q4_h_in.is_some() {
+            // Qwen4 の入口の残差は下で R に写す（埋め込みは使わない）
+        } else { match h_in {
             Some(h) => {
                 assert_eq!(h.len(), t * d, "入口の残差の大きさ");
                 h2d(self.sc.h.ptr, unsafe { std::slice::from_raw_parts(h.as_ptr().cast(), h.len() * 4) });
@@ -1928,15 +2206,106 @@ impl Model {
                     }
                 }
             }
-        }
+        } }
         if let Some(dp) = dump.as_deref_mut() {
             dp.emb.extend(d2h_f32(self.sc.h.f32p(), t * d));
         }
+        if let Some(q) = self.cfg.q4 {
+            let qs = self.sc.q4.as_ref().unwrap();
+            upload_i32(&qs.gp, &[seq.pos as i32, t as i32, seq.ikr_base(), 0]);
+            let (r4, _) = seq.ikr_ring();
+            if r4 > 0 {
+                // 生の k の輪: この forward の語と前の未完成の塊の 3 語が輪に収まること
+                assert!(t + 3 <= r4 * 4, "生の k の輪（{} 語）に 1 回の語数 {t} が収まらない（--ikr-ring を上げる）", r4 * 4);
+                let krs: Vec<i32> = (0..t).map(|i| seq.ikr_row(seq.pos + i)).collect();
+                upload_i32(&qs.krs, &krs);
+            }
+            match self.q4_h_in.take() {
+                // 層の答え合わせ: 入口の残差 R [T][G·d]（--layers a:b --h-in）
+                Some(r) => {
+                    assert_eq!(r.len(), t * q.g * d, "入口の残差（Qwen4 は [T][G·d]）の大きさ");
+                    h2d(qs.r.ptr, unsafe { std::slice::from_raw_parts(r.as_ptr().cast(), r.len() * 4) });
+                }
+                None => check(
+                    unsafe { qwen4::infer_q4_repeat(self.sc.h.f32p(), d as i64, q.g as i32, d as i32, t as i32, qs.r.f32p(), self.st) },
+                    "q4 repeat",
+                ),
+            }
+            // PLE の行を手元で引く（層 1 で使う）
+            if let Some(tb) = self.q4m.as_ref().and_then(|m| m.table.as_ref()) {
+                let mut buf = std::mem::take(&mut self.ple_host);
+                let np = tb.rows(seq.ple_prev, tokens, &mut buf);
+                if self.spec.as_ref().is_some_and(|b| b.active) {
+                    // 確かめ: 前の 2 語は確定で受け取った分だけ進める
+                    seq.ple_pend = tokens.to_vec();
+                } else {
+                    seq.ple_prev = np;
+                }
+                self.ple_host = buf;
+            }
+        }
         let (mut gi, mut ai) = (0usize, 0usize);
+        // Qwen4: 層の最後のゲートつき残差の後半（R += inj ⊗ h）を次の層の前半に融かす（プレフィルの GEMM の道）。pending = まだ足していない
+        let mut pending = false;
         for li in 0..self.layers.len() {
             let il = self.layer0 + li;
             let l = &self.layers[li];
             let lp = self.cfg.lp;
+            if let Some(q4l) = &l.q4 {
+                let gemm = path == Path::Gemm;
+                let sc = &self.sc;
+                let qs = sc.q4.as_ref().unwrap();
+                if pending && q4l.ple.is_some() {
+                    self.hc_post(sc, t, self.st);
+                    pending = false;
+                }
+                if let Some(pw) = &q4l.ple {
+                    let q = self.cfg.q4.unwrap();
+                    assert_eq!(self.ple_host.len(), t * q.ple_dim, "PLE の行");
+                    check(
+                        unsafe { kffi::cudaMemcpyAsync(qs.pe.ptr, self.ple_host.as_ptr().cast(), t * q.ple_dim * 4, 1, self.st) },
+                        "PLE の行の写し",
+                    );
+                    match self.spec.as_ref().filter(|b| b.active) {
+                        Some(b) => {
+                            let m = qwen4::PleMode::Verify { slots: qs.iota.ptr.cast(), nb: 1, tq: t, hist: b.ple_hist.f32p() };
+                            self.ple_apply_mode(pw, sc, t, gemm, seq.ple_at(), 0, m, self.st)
+                        }
+                        None => self.ple_apply(pw, sc, t, gemm, seq.ple_at(), self.st),
+                    }
+                }
+                self.hc_pre2(&q4l.hc_attn, sc, qs.r.f32p(), t, gemm, pending, self.st);
+                pending = false;
+                check(unsafe { kffi::cudaMemsetAsync(sc.h.ptr, 0, t * d * 4, self.st) }, "h を 0 に");
+                match &l.mix {
+                    Mix::Gdn(w) => {
+                        self.gdn_layer(w, gi, seq, t, path, il, &mut dump);
+                        gi += 1;
+                    }
+                    Mix::Attn(w) => {
+                        self.attn_layer(w, ai, seq, t, path, il, &mut dump, q4l.idx.as_ref());
+                        ai += 1;
+                    }
+                }
+                self.hc_pre2(&q4l.hc_ffn, sc, qs.r.f32p(), t, gemm, true, self.st);
+                check(unsafe { kffi::cudaMemsetAsync(sc.h.ptr, 0, t * d * 4, self.st) }, "h を 0 に");
+                self.ffn(l, t, path);
+                // 後半は次の層の前半に融かす（融かせない道・最後の層・層ごとの控え・NaN の数えのときはここで）
+                if self.hc_postnorm_ok(gemm) && li + 1 < self.layers.len() && dump.is_none() && !self.opt.check_finite {
+                    pending = true;
+                    continue;
+                }
+                self.hc_post(sc, t, self.st);
+                let wd = self.cfg.q4.unwrap().g * d;
+                self.finite(qs.r.f32p(), t * wd, &format!("層 {il} の残差"));
+                if let Some(dp) = dump.as_deref_mut() {
+                    if dp.h.len() <= li {
+                        dp.h.resize(li + 1, vec![]);
+                    }
+                    dp.h[li].extend(d2h_f32(qs.r.f32p(), t * wd));
+                }
+                continue;
+            }
             if let Some(hw) = l.hc.as_ref() {
                 self.hc_route(&self.sc, lp.unwrap().mhc_first(il), &hw.attn_w, &hw.attn_b, t, self.st);
             }
@@ -1955,7 +2324,7 @@ impl Model {
                     gi += 1;
                 }
                 Mix::Attn(w) => {
-                    self.attn_layer(w, ai, seq, t, path, il, &mut dump);
+                    self.attn_layer(w, ai, seq, t, path, il, &mut dump, None);
                     ai += 1;
                 }
             }
@@ -2006,7 +2375,7 @@ impl Model {
 
     /// prefill の入口を選べる形（h_in は [T][d]、forward_from と同じ）
     pub fn prefill_from(&mut self, seq: &mut Seq, tokens: &[u32], h_in: Option<&[f32]>, mut dump: Option<&mut Dump>) -> usize {
-        let (d, c) = (self.cfg.d, self.opt.chunk);
+        let (c, d) = (self.opt.chunk, self.cfg.q4.map_or(self.cfg.d, |q| q.g * self.cfg.d));
         let mut last = 0;
         for (i, ch) in tokens.chunks(c).enumerate() {
             let h = h_in.map(|h| &h[i * c * d..(i * c + ch.len()) * d]);
@@ -2022,14 +2391,20 @@ impl Model {
         let out = self.output.as_ref().expect("出力の層を載せていない（--layers で一部だけ）");
         let d = self.cfg.d;
         let sc = &self.sc;
-        let x = unsafe { sc.h.f32p().add(r0 * d) };
-        check(
-            unsafe {
-                kffi::infer_m_rmsnorm(x, d as i64, self.out_norm.f32p(), d as i32, n as i32, self.cfg.eps, sc.xa.f32p(), d as i64, null_mut(),
-                                      0, self.st)
-            },
-            "output_norm",
-        );
+        if let Some(q) = self.cfg.q4 {
+            // 最後の混ぜ（norm なし）→ lm_head
+            let r = unsafe { sc.q4.as_ref().unwrap().r.f32p().add(r0 * q.g * d) };
+            self.hc_pre(&self.q4m.as_ref().unwrap().hc_out, sc, r, n, false, self.st);
+        } else {
+            let x = unsafe { sc.h.f32p().add(r0 * d) };
+            check(
+                unsafe {
+                    kffi::infer_m_rmsnorm(x, d as i64, self.out_norm.f32p(), d as i32, n as i32, self.cfg.eps, sc.xa.f32p(), d as i64, null_mut(),
+                                          0, self.st)
+                },
+                "output_norm",
+            );
+        }
         self.xprep(sc.xa.f32p(), d, n, &sc.xp_d);
         check(
             unsafe { ffi::infer_g3_gemv(out.qt, out.buf.ptr, d as i32, out.n as i32, sc.xp_d.ptr, sc.logits.f32p(), n as i32, 0, 0, self.st) },

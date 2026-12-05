@@ -240,6 +240,14 @@ struct AttnParams {
     // （短い列を細かく分けすぎず、長い列を分け足りなくしない）。幅の選び方にだけ使い、split の数と作業場は max_kv で数える
     // （GPU の kv_len と同じ値を渡す。ずれても速さが変わるだけ。0 以下か max_kv より大きい値があれば -2）
     const int32_t* kv_len_host;
+    // Qwen4 の QSA をマスクつきの密な Attention で（任意。null なら使わない）: gmask [n_tok][gmask_ld]（トークン = q_start からの通し番号）、
+    // ビット g = 完成した塊 g（key 4g..4g+3）を見る。完成していない塊（4·((pos+1)/4) 以降）は因果のとおり全部見る
+    const uint32_t* gmask;
+    int32_t gmask_ld;
+    int32_t gmask_pad;
+    // 列ごとの key の下限 [n_seq]（任意。null なら 0）: key の位置 < kv_start[seq] は見ない（q4-offload: MTP の KV の窓で、
+    // 頭の控えから戻した列の「輪に無い」所を見ないため）。どの行も自分の位置は見えること（kv_start ≤ その列の最初の q の位置）
+    const int32_t* kv_start;
 };
 
 namespace {
@@ -377,7 +385,8 @@ __global__ void __launch_bounds__(C::NT, C::MINB) attn_kernel(const AttnParams a
         if (kv_lo >= kv_end) return;
         kv_hi = min(kv_end, kv_lo + a.kv_chunk);
     }
-    const int j0 = kv_lo / BK, j1 = (kv_hi + BK - 1) / BK;
+    const int kst = a.kv_start ? a.kv_start[seq] : 0;
+    const int j0 = max(kv_lo, kst) / BK, j1 = (kv_hi + BK - 1) / BK;
 
     // Q の塊（行 r = トークン r/G の、頭 g*G + r%G）
     for (int i = tid; i < ROWS * (D / 8); i += C::NT) {
@@ -492,7 +501,9 @@ __global__ void __launch_bounds__(C::NT, C::MINB) attn_kernel(const AttnParams a
             for (int c = 0; c < C::CPT; ++c) {
                 const int col = sc0 + c, kp = j * BK + col;
                 const float s = sv[c];
-                const bool ok = row_ok && kp < kv_hi && kp <= my_pos;
+                bool ok = row_ok && kp < kv_hi && kp <= my_pos && kp >= kst;
+                if (a.gmask && ok && kp < ((my_pos + 1) & ~3))
+                    ok = (a.gmask[int64_t(qs + my_row / G) * a.gmask_ld + (kp >> 7)] >> ((kp >> 2) & 31)) & 1u;
                 sv[c] = ok ? s * scale_log2 : -INFINITY;
                 mx = fmaxf(mx, sv[c]);
             }

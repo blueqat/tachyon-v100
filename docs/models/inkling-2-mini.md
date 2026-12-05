@@ -95,7 +95,7 @@ we have not separated the causes.
 
 ## Benchmarks
 
-One Tesla V100-SXM3-32GB (driver 570.86, CUDA 12.5), IQ4_NL, temperature 0, `inkcheck`, internal measurements, **preliminary**.
+One V100 32 GB (driver 570.86, CUDA 12.5), IQ4_NL, temperature 0, `inkcheck`, internal measurements, **preliminary**.
 llama.cpp = upstream master 29b52d398 on the same GPU and weights (flash attention cannot be enabled for this model in llama.cpp because of the position bias).
 
 | | Tachyon | llama.cpp |

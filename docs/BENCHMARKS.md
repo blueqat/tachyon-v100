@@ -1,6 +1,6 @@
 # Benchmark method
 
-All numbers in the README were measured on one V100-SXM3-32GB (900 GB/s HBM2), with the **same GGUF file** for Tachyon-v100 and llama.cpp.
+All numbers in the README were measured on one V100 32 GB (900 GB/s HBM2), with the **same GGUF file** for Tachyon-v100 and llama.cpp.
 They are preliminary: the GPU was shared with other jobs during some runs. Re-run on a dedicated GPU before quoting them.
 
 ## Engine only (no HTTP)

@@ -27,7 +27,7 @@ CUDA_VISIBLE_DEVICES=0 target/release/tachyon serve --gguf weights/q36/Qwen3.6-3
 
 ## Benchmarks (preliminary)
 
-One V100-SXM3-32GB, same GGUF for both engines. llama-server = llama.cpp with `-c 131072 -np 4 -ub 2048 -b 2048`, KV q8_0.
+One V100 32 GB, same GGUF for both engines. llama-server = llama.cpp with `-c 131072 -np 4 -ub 2048 -b 2048`, KV q8_0.
 Internal measurements, partly on a shared GPU; to be re-measured on the current upstream files before quoting.
 
 | | Tachyon-v100 | llama-server |

@@ -51,7 +51,7 @@ __host__ __device__ constexpr bool known_type(int t) {
 }
 
 // 書き出しの形
-enum Mode : int { M_F32 = 0, M_F16 = 1, M_ADD = 2, M_SWIGLU = 3 };
+enum Mode : int { M_F32 = 0, M_F16 = 1, M_ADD = 2, M_SWIGLU = 3, M_HCMIX = 4 };
 
 constexpr int MAXMAT = 4;
 struct Mat {
@@ -65,6 +65,12 @@ struct Args {
     const __half* x;
     float* ws;  // split-K の作業場（分けごとに m × n の f32）
     int nmat, mode, k, m, ldx, kchunk;  // kchunk = 1 つの分けの要素数
+    // M_HCMIX（Qwen4 のゲートつき残差の up ＋混ぜ）: 列は e·4 + s の並び（重みの行を並べ替えてある）。
+    // hx[t][e] = (1/G) Σ_s σ(y[t][e·4+s])·hn[t][s·D + e]（hx16 があれば f16 も）。y は書かない
+    const float* hn;
+    float* hx;
+    __half* hx16;
+    int hG, hD;
 };
 
 // タイルの形。BM×BN をブロック、WM×WN を掛ける側の 1 warp が受け持つ。BK は 32（deq8 のかたまり 1 つ）
@@ -630,7 +636,22 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 const float* s = sc + r * 20 + c8;
                 const int64_t o = int64_t(m0 + tr) * ldy + gc;
                 const bool full = gc + 8 <= nout;
-                if (mode == M_F16) {
+                if (mode == M_HCMIX) {
+                    // 8 列 = 要素 2 つ × 本 4（列 gc は 8 の倍数・e0 = gc/4）。足し順は hc_mix_kernel と同じ（s の順に fma）
+                    const int64_t t = m0 + tr;
+                    const float ig = 1.f / a.hG;
+#pragma unroll
+                    for (int ee = 0; ee < 2; ++ee) {
+                        const int e = gc / 4 + ee;
+                        float acc2 = 0.f;
+#pragma unroll
+                        for (int s2 = 0; s2 < 4; ++s2)
+                            acc2 = fmaf(1.f / (1.f + expf(-s[ee * 4 + s2])), a.hn[t * 4 * a.hD + int64_t(s2) * a.hD + e], acc2);
+                        acc2 *= ig;
+                        a.hx[t * a.hD + e] = acc2;
+                        if (a.hx16) a.hx16[t * a.hD + e] = __float2half(acc2);
+                    }
+                } else if (mode == M_F16) {
                     __half* yp = static_cast<__half*>(y) + o;
                     if (full && (reinterpret_cast<uintptr_t>(yp) & 15) == 0) {
                         *reinterpret_cast<uint4*>(yp) =
@@ -833,6 +854,19 @@ int infer_gemm_swiglu(int tg, const void* wg, int tu, const void* wu, int k, int
     a.nmat = 2, a.mode = M_SWIGLU, a.k = k, a.m = m, a.ldx = k;
     a.x = static_cast<const __half*>(x);
     return run_cfg(cfg, a, 1, s);
+}
+
+// Qwen4 のゲートつき残差の up と混ぜを 1 本で（M_HCMIX・上の Args の説明）。w は fp16 [G·D][k] で行を e·G + s に並べ替えた物。G = 4 だけ
+int infer_gemm_hcmix(const void* w, int k, int G, int D, int m, const void* x, const float* hn, float* hx, void* hx16, cudaStream_t s) {
+    if (G != 4 || D % 8) return -2;
+    if (int e = check_mat(Q_F16, w, k)) return e;
+    if (m <= 0) return 0;
+    Args a{};
+    a.mat[0] = Mat{static_cast<const uint8_t*>(w), qtype_row_bytes(Q_F16, k), nullptr, Q_F16, G * D, G * D, 0};
+    a.nmat = 1, a.mode = M_HCMIX, a.k = k, a.m = m, a.ldx = k;
+    a.x = static_cast<const __half*>(x);
+    a.hn = hn, a.hx = hx, a.hx16 = static_cast<__half*>(hx16), a.hG = G, a.hD = D;
+    return run_cfg(auto_cfg(m), a, 1, s);
 }
 
 // 同じ X に何本かの行列（qkv と gate、q・k・v など）を 1 回の起動で。行列 i は Y_i[m, ns[i]]（mode は全部同じ、split-K なし）

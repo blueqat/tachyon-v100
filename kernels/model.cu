@@ -148,6 +148,9 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ 
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.f + expf(-x)); }  // gdn.cu と同じ（expf）
 __device__ __forceinline__ float sigm_f(float x) { return 1.f / (1.f + expf(-x)); }
+// GDN の出口のゲート（gdn.cu の k_gate_sig と同じ。infer_m_set_gate で決める）
+__constant__ int m_gate_sig = 0;
+__device__ __forceinline__ float zgate_f(float z) { return m_gate_sig ? sigm_f(z) : silu_f(z); }
 __device__ __forceinline__ float softplus_f(float x) { return x > 20.f ? x : log1pf(expf(x)); }
 __device__ __forceinline__ float4 ldf4(const float* p) { return *reinterpret_cast<const float4*>(p); }
 
@@ -282,8 +285,8 @@ __global__ void __launch_bounds__(GS_NT) gdn_step_kernel(const float* __restrict
     if (warp == 0) {  // 出口: rms_norm(o) × w × silu(z)（decode_kernel と同じ）→ ssm_out の x の下ごしらえ
         const float4 ov = ldf4(&o_s[lane * 4]);
         const float rs = rsqrtf(wsum(dot4f(ov, ov)) / D + eps);
-        const float4 ow = make_float4(ov.x * rs * nw.x * silu_f(zv.x), ov.y * rs * nw.y * silu_f(zv.y), ov.z * rs * nw.z * silu_f(zv.z),
-                                      ov.w * rs * nw.w * silu_f(zv.w));
+        const float4 ow = make_float4(ov.x * rs * nw.x * zgate_f(zv.x), ov.y * rs * nw.y * zgate_f(zv.y), ov.z * rs * nw.z * zgate_f(zv.z),
+                                      ov.w * rs * nw.w * zgate_f(zv.w));
         *reinterpret_cast<float4*>(&out_s[lane * 4]) = ow;
         if (y) *reinterpret_cast<float4*>(y + int64_t(b) * y_ld + h * D + lane * 4) = ow;
         __syncwarp();
@@ -469,6 +472,9 @@ __global__ void nonfinite_kernel(const float* __restrict__ x, int64_t n, int* __
 #define M_G3_TYPES(X) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_Q8_0) X(Q_IQ4_NL) X(Q_IQ4_XS)
 
 extern "C" {
+
+// GDN の出口のゲートを決める（1 = sigmoid・0 = silu）。モデルを読むときに 1 回
+int infer_m_set_gate(int sig) { return int(cudaMemcpyToSymbol(m_gate_sig, &sig, sizeof(int))); }
 
 // y[t][k] = token_embd[ids[t]]（w は GGUF の並び・型 qtype）。戻り値: 0 = 成功、-1 = 型が無い、-2 = k が 32 の倍数でない
 int infer_m_embed(int qtype, const void* w, int k, const int* ids, int n_tok, float* y, cudaStream_t s) {

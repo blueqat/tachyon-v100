@@ -737,7 +737,9 @@ pub(crate) enum Probe {
 pub(crate) async fn probe(st: &Arc<AppState>) -> Result<Probe, String> {
     let t0 = Instant::now();
     let msgs = json!([{"role": "user", "content": "Reply with OK."}]);
-    let opts = ChatOptions { add_generation_prompt: true, enable_thinking: Some(false), reasoning_effort: Some(st.cfg.default_effort.clone()), preserve_thinking: Some(false), ..Default::default() };
+    // Qwen4 のテンプレートは「考えない＋ effort が off 以外」を誤りにする → 考えないときは effort を書かない
+    let effort = if crate::template::qwen4_efforts() { None } else { Some(st.cfg.default_effort.clone()) };
+    let opts = ChatOptions { add_generation_prompt: true, enable_thinking: Some(false), reasoning_effort: effort, preserve_thinking: Some(false), ..Default::default() };
     let st2 = st.clone();
     let prep = tokio::task::spawn_blocking(move || prepare(&st2, "probe:health", 4096, &msgs, None, &opts)).await.map_err(|e| e.to_string())?.map_err(|e| e.message)?;
     let req = GenRequest {

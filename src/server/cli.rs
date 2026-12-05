@@ -77,6 +77,10 @@ pub fn load_tokenizer(a: &ServeArgs) -> Result<(Arc<Tokenizer>, Arc<ChatTemplate
     // 会話の回ごとの覚えはアカウントごと（Tokenizer::encode_cached）
     tok.set_word_cache(a.flag("word-cache"));
     let tpl_path = a.s("template").map(PathBuf::from).unwrap_or_else(|| hf.join("chat_template.jinja"));
+    // Qwen4 のテンプレート（reasoning_effort が xhigh・high・low・off）なら口の受ける組も Qwen4 の物に
+    if std::fs::read_to_string(&tpl_path).is_ok_and(|src| crate::template::is_qwen4_template(&src)) {
+        crate::template::set_qwen4_efforts();
+    }
     let tpl = ChatTemplate::from_file(&tpl_path).map_err(|e| e.to_string())?;
     Ok((Arc::new(tok), Arc::new(tpl)))
 }
@@ -112,6 +116,11 @@ pub fn server_config(a: &ServeArgs, sha: String) -> Result<ServerConfig, String>
     }
     Ok(ServerConfig {
         model_name: a.s("model-name").unwrap_or(d.model_name.as_str()).to_string(),
+        // reasoning_effort の既定（--default-effort。無ければ medium、Qwen4 のテンプレートなら high＝モデルの既定）
+        default_effort: a
+            .s("default-effort")
+            .map(String::from)
+            .unwrap_or_else(|| if crate::template::qwen4_efforts() { "high".into() } else { d.default_effort.clone() }),
         weights_sha: sha,
         max_context,
         max_prompt_tokens: a.n("max-prompt", max_context)?,

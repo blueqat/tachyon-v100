@@ -126,7 +126,7 @@ fn put_top(rows: &[tachyon_v100::mtp::TopRow], topi: &mut Vec<i32>, topv: &mut V
 fn cmd_teacher(dir: &str, src: &str, rest: &[String]) {
     let q = load_seq(dir);
     let n = q.s.len();
-    let mut m = open_head(src, rest, MtpOpts { slots: 1, max_ctx: n.next_power_of_two().max(64), topk: 32, kv_pages: 0 });
+    let mut m = open_head(src, rest, MtpOpts { slots: 1, max_ctx: n.next_power_of_two().max(64), topk: 32, kv_pages: 0, window: 0 });
     let hd = DevBuf::from_f32(&q.h);
     let (mut topi, mut topv, mut lse, mut hout, mut full) = (vec![], vec![], vec![], vec![], vec![]);
     let n_full = 2;
@@ -158,7 +158,7 @@ fn cmd_teacher(dir: &str, src: &str, rest: &[String]) {
 fn cmd_sim(dir: &str, src: &str, k: usize, rest: &[String]) {
     let q = load_seq(dir);
     let n = q.s.len();
-    let mut m = open_head(src, rest, MtpOpts { slots: 2, max_ctx: (n + 64).next_power_of_two(), topk: 32, kv_pages: 0 });
+    let mut m = open_head(src, rest, MtpOpts { slots: 2, max_ctx: (n + 64).next_power_of_two(), topk: 32, kv_pages: 0, window: 0 });
     m.trace = Some(Trace { full: 4, ..Default::default() });
     let mut tgt = Replay { s: q.s.clone(), arg: q.arg.clone(), h: DevBuf::from_f32(&q.h), e: q.e, n_rows: 0 };
     // ref_mtp.py の sim と同じ長さ: 最後の新しい語は記録の最後の行の argmax（位置 n）まで
@@ -202,7 +202,7 @@ fn bench_ms(mut f: impl FnMut()) -> f32 {
 }
 
 fn cmd_bench(src: &str, rest: &[String]) {
-    let mut m = open_head(src, rest, MtpOpts { slots: 32, max_ctx: 8192, topk: 1, kv_pages: 0 });
+    let mut m = open_head(src, rest, MtpOpts { slots: 32, max_ctx: 8192, topk: 1, kv_pages: 0, window: 0 });
     let e = m.dims.n_embd;
     // 作った h（本体の h_nextn は output_norm の後なので大きさ ~1。でたらめでよい）
     let mut rng = 12345u64;

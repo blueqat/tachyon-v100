@@ -91,6 +91,12 @@ pub struct AttnParams {
     /// （短い列を細かく分けすぎず、長い列を分け足りなくしない）。幅の選び方にだけ使う（split の数と作業場は max_kv で数える）。
     /// GPU の kv_len と同じ値にし、ws_bytes と attn に同じものを渡す（0 以下か max_kv より大きい値があれば attn は「形が合わない」）
     pub kv_len_host: *const i32,
+    /// Qwen4 の QSA をマスクつきの密な Attention で: 塊の印 [n_tok][gmask_ld]（null なら使わない）
+    pub gmask: *const u32,
+    pub gmask_ld: i32,
+    pub gmask_pad: i32,
+    /// 列ごとの key の下限 [n_seq]（null なら 0。q4-offload: MTP の KV の窓で、輪に無い所を見ない）
+    pub kv_start: *const i32,
 }
 
 mod ffi {
@@ -295,6 +301,10 @@ impl AttnParams {
             max_kv: 0,
             scale: 0.0,
             kv_len_host: null(),
+            gmask: null(),
+            gmask_ld: 0,
+            gmask_pad: 0,
+            kv_start: null(),
         }
     }
 }

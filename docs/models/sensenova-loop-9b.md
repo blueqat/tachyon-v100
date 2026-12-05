@@ -13,12 +13,14 @@ This page contains **no model weights**; download them from the official reposit
 | `mmproj-SenseNova-Loop-9B-F16.gguf` | same | 0.92 GB | vision tower (`--mmproj`) |
 | `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` | [sensenova/SenseNova-Loop-9B-AWQ](https://huggingface.co/sensenova/SenseNova-Loop-9B-AWQ) (or the main repo, which asks you to accept its terms) | small | `--hf <dir>` |
 
+Use revision `b489b15c` (2026-11-20) of the GGUF repository, as in the commands below. The upstream re-export of 2026-11-30 (`921744aa`, "step9000 MTP") no longer carries the `sensenova_loop.mhc.*` metadata keys (loop start/end, streams, Sinkhorn iterations), and Tachyon stops at load because it cannot find `sensenova_loop.mhc.start`. Support for the new export is not done yet.
+
 The tokenizer has the same vocabulary and merges as Qwen3.8 but a different pre-tokenizer regex; use the Loop files, not the Qwen ones.
 The MTP head is inside the main GGUF (tensor block `blk.56`), so no `--mtp-gguf` is needed. The vocabulary (248,320 tokens) is the same as Qwen3.8,
 so the reduced MTP output vocabulary `data/draft_vocab_q38.txt` from this repository applies (optional; without it the MTP head uses the full vocabulary).
 
 ```sh
-huggingface-cli download sensenova/SenseNova-Loop-9B-GGUF SenseNova-Loop-9B-Q4_K_M.gguf mmproj-SenseNova-Loop-9B-F16.gguf --local-dir weights/loop9b
+huggingface-cli download sensenova/SenseNova-Loop-9B-GGUF SenseNova-Loop-9B-Q4_K_M.gguf mmproj-SenseNova-Loop-9B-F16.gguf --revision b489b15c1e359e6ad429566ab02067bc4b1b12b5 --local-dir weights/loop9b
 huggingface-cli download sensenova/SenseNova-Loop-9B-AWQ tokenizer.json tokenizer_config.json chat_template.jinja --local-dir weights/loop9b/hf
 CUDA_VISIBLE_DEVICES=0 target/release/tachyon serve --gguf weights/loop9b/SenseNova-Loop-9B-Q4_K_M.gguf --hf weights/loop9b/hf \
   --mmproj weights/loop9b/mmproj-SenseNova-Loop-9B-F16.gguf --draft-vocab data/draft_vocab_q38.txt \
@@ -46,7 +48,7 @@ greedy, up to 32 tokens each (two prompts stop early at end of sequence: 32+9+32
 
 ## Benchmarks
 
-One Tesla V100-SXM3-32GB (driver 570.86, CUDA 12.5), Q4_K_M, temperature 0, one user unless noted, engine measurements (`tachyon bench` /
+One V100 32 GB (driver 570.86, CUDA 12.5), Q4_K_M, temperature 0, one user unless noted, engine measurements (`tachyon bench` /
 `tachyon spec`), internal measurements. **Preliminary**: re-measure on your hardware before quoting.
 
 | | Q4_K_M | Q8_0 |

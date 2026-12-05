@@ -17,6 +17,7 @@
 use crate::attn::{self, AttnParams, RopeParams};
 use crate::cuda::{self, ffi, ffi::Stream, DevBuf};
 use crate::gguf::{Model, TensorView};
+use crate::model::qwen4::{self as q4m, HcBufs, HcW};
 use crate::spec::{self, DraftAsk, DraftOut, Drafter, Observe, SeqId};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -43,6 +44,9 @@ mod kffi {
             x: *const c_void, xlo: *const c_void, ldx: i32, mode: i32, cfg: i32, s: Stream,
         ) -> i32;
         pub fn infer_m_f32_to_f16(x: *const f32, n: i64, y: *mut c_void, s: Stream) -> i32;
+        pub fn infer_m_embed(qtype: i32, w: *const c_void, k: i32, ids: *const i32, n_tok: i32, y: *mut f32, s: Stream) -> i32;
+        pub fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: i32, s: Stream) -> i32;
+        pub fn cudaMemsetAsync(p: *mut c_void, v: i32, n: usize, s: Stream) -> i32;
         pub fn infer_mtp_topk(
             x: *const f32, n: i32, ld: i64, rows: i32, k: i32, ws: *mut c_void, ws_bytes: i64, oi: *mut i32, ov: *mut f32, olse: *mut f32,
             s: Stream,
@@ -309,12 +313,31 @@ pub struct MtpOpts {
     pub topk: usize,
     /// KV の頁の数（0 なら slots × max_ctx/64。> 0 なら本体と同じ頁の番号を set_pages で渡す＝M3 の頁を配る置き場）
     pub kv_pages: usize,
+    /// q4-offload: MTP の Attention が見る窓（最後の window 語・64 の倍数に切り上げ。0 か max_ctx 以上なら窓にしない＝前と同じ。
+    /// 升の数 × 輪（window/64 + 2 頁）が窓なしの頁の数より少なくならないときも窓にしない）。
+    /// 窓のとき MTP の KV は升ごとの輪（window/64 + 2 頁）で、本体の頁の番号とは別。下書きの当たりにだけ響き、答え（確かめ）は変わらない
+    pub window: usize,
 }
 
 impl Default for MtpOpts {
     fn default() -> Self {
-        MtpOpts { slots: 8, max_ctx: 8192, topk: 1, kv_pages: 0 }
+        MtpOpts { slots: 8, max_ctx: 8192, topk: 1, kv_pages: 0, window: 0 }
     }
+}
+
+/// MTP の窓の下限（語。これより小さい指定はこれに上げる）
+pub const MIN_WINDOW: usize = 1024;
+
+/// 頭の控え（GPU・RAM の段）に写す MTP の窓の尻尾（語）。TACHYON_MTP_TAIL（既定 32,768。窓より大きければ窓まで）
+/// 12-04: 既定を 4,096 → 32,768 に。4,096 では長い会話の 2 手番目で戻した所の前の文を覆わず、下書きの受け取りが落ちた
+/// （32,768 なら前と全く同じ）。代わりに GPU の控え 1 つが 8.1 MiB → 約 64 MiB（2 KiB／語）になる
+pub fn default_tail() -> usize {
+    std::env::var("TACHYON_MTP_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(32768)
+}
+
+/// MTP の窓の既定（語）。TACHYON_MTP_WINDOW（0 で窓にしない）
+pub fn default_window() -> usize {
+    std::env::var("TACHYON_MTP_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(32_768)
 }
 
 /// 1 行の入力（升・位置・語・h の番地。null は 0）
@@ -395,6 +418,8 @@ struct Meta {
     cdst: usize,
     csrc: usize,
     feed: usize,
+    /// 列ごとの key の下限（MTP の窓・頭の控えから戻した列の輪に無い所）
+    kst: usize,
 }
 
 impl Meta {
@@ -415,9 +440,10 @@ impl Meta {
         let cdst = take(slots.max(r) * 8);
         let csrc = take(slots.max(r) * 8);
         let feed = take(r * 4);
+        let kst = take(r * 4);
         // 頁表は最後（送るのは使った所まで）
         let bt = take(r * bt_ld * 4);
-        Meta { dev: DevBuf::new(off), host: vec![0; off], tok, pos, slot, hptr, q_start, kv_len, bt, gidx, cdst, csrc, feed }
+        Meta { dev: DevBuf::new(off), host: vec![0; off], tok, pos, slot, hptr, q_start, kv_len, bt, gidx, cdst, csrc, feed, kst }
     }
     fn put_i32(&mut self, at: usize, v: &[i32]) {
         for (i, x) in v.iter().enumerate() {
@@ -439,6 +465,32 @@ impl Meta {
     }
 }
 
+/// Qwen4 の MTP（vLLM の qwen4_exp の MTP と同じ作り。tools/ref_qwen4_mtp.py）:
+///   e = fc_e(RMSNorm(embed(x))·w_e)、hn = RMSNorm_全体(R_本体)·w_h、H_s = fc_h(hn_s)、R' = H + e（4 本に）→ 層（ゲートつき残差＋Attention＋MoE）→ 混ぜ → lm_head。
+///   次の段の隠れは R''（混ぜる前の残差 4 本）。MTP の層の QSA の索引はまだ使わない（MTP の Attention は全部の語を見る。下書きの質だけに響く）
+pub struct Q4Mtp {
+    g: usize,
+    lr: usize,
+    fc_e: G3Mat,
+    fc_h: G3Mat,
+    norm_e: DevBuf,
+    norm_h: DevBuf,
+    hc_attn: HcW,
+    hc_ffn: HcW,
+    hc_out: HcW,
+    hb: HcBufs,
+    r: DevBuf,     // f32 [32][G·d] MTP の層の残差
+    hin: DevBuf,   // f32 [32][G·d] 本体の隠れ（番地の表から）
+    hn: DevBuf,    // f32 [32][G·d] 全体の RMSNorm の後
+    hh: DevBuf,    // f32 [32·G][d] fc_h の出口
+    eraw: DevBuf,  // f32 [32][d]
+    en: DevBuf,    // f32 [32][d]
+    e: DevBuf,     // f32 [32][d]
+    xa: DevBuf,    // f32 [32][d] ブロックの入口
+    bo: DevBuf,    // f32 [32][d] ブロックの出口
+    xf: DevBuf,    // f32 [32][d] 最後の混ぜの出口（lm_head の入口）
+}
+
 /// MTP の 1 段と、その KV・作業場
 pub struct MtpHead {
     pub w: MtpWeights,
@@ -446,6 +498,12 @@ pub struct MtpHead {
     pub ash: attn::Shape,
     pub opts: MtpOpts,
     pub pages_per_slot: usize,
+    /// q4-offload: 窓（語・64 の倍数。0 = 窓にしない）・升ごとの輪の頁の数・頁表の 1 列の幅（窓なら輪の頁の数）
+    win: usize,
+    ring_pages: usize,
+    bt_ld: usize,
+    /// 升ごとの「輪に本物がある」位置の下限（頭の控えから戻した列は、戻した所より前の MTP の KV を持たない）
+    valid_lo: Vec<usize>,
     kc: DevBuf,
     vc: DevBuf,
     // 作業場（MAX_ROWS 行ぶん）
@@ -508,6 +566,10 @@ pub struct MtpHead {
     /// 1 回の run の行の数（記録）
     pub n_forward: usize,
     pub n_rows: usize,
+    /// Qwen4 の MTP（Some なら enq はこの形）
+    q4: Option<Q4Mtp>,
+    /// 本体の隠れの 1 行の幅（h の行・pend・hout。Qwen4 は G·d、ほかは n_embd）
+    pub hw: usize,
 }
 
 fn f32buf(v: &[f32]) -> DevBuf {
@@ -662,21 +724,43 @@ impl MtpHead {
         if w.embd.k != n_embd {
             return Err("token_embd の幅が違う".into());
         }
+        Self::assemble(w, dims, ash, opts, n_embd)
+    }
+
+    /// 重み・形から作業場と KV を取って組み立てる（hw は本体の隠れの 1 行の幅）
+    fn assemble(w: MtpWeights, dims: Dims, ash: attn::Shape, opts: MtpOpts, hw: usize) -> Result<MtpHead, String> {
+        let (n_embd, n_vocab) = (dims.n_embd, dims.n_vocab);
+        let (hd, kvd) = (dims.n_head * dims.head_dim, dims.n_head_kv * dims.head_dim);
         let r = MAX_ROWS;
         let pages_per_slot = opts.max_ctx.div_ceil(attn::PAGE);
-        let n_pages = if opts.kv_pages > 0 { opts.kv_pages } else { opts.slots * pages_per_slot };
+        // 窓は 1 回に流す行（GEMM の追いつき 512 行）より広く（どの行も窓の中に自分がいて、輪の中で書く所と読む所が重ならない）
+        let mut win = if opts.window > 0 && opts.window < opts.max_ctx { opts.window.max(MIN_WINDOW).div_ceil(attn::PAGE) * attn::PAGE } else { 0 };
+        // 窓で KV が減るときだけ窓にする（升の数 × 輪が、窓なしの頁の数より少ないとき。減らないなら前と同じ＝頭の控えも前のまま）
+        let full_pages = if opts.kv_pages > 0 { opts.kv_pages } else { opts.slots * pages_per_slot };
+        if win > 0 && opts.slots * (win / attn::PAGE + 2) >= full_pages {
+            win = 0;
+        }
+        let ring_pages = if win > 0 { win / attn::PAGE + 2 } else { 0 };
+        let bt_ld = if win > 0 { ring_pages } else { pages_per_slot };
+        let n_pages = if win > 0 {
+            opts.slots * ring_pages
+        } else if opts.kv_pages > 0 {
+            opts.kv_pages
+        } else {
+            opts.slots * pages_per_slot
+        };
         let page_bytes = ash.page_bytes(false);
         let kc = DevBuf::new(n_pages * page_bytes);
         let vc = DevBuf::new(n_pages * page_bytes);
         let xpb = |k: usize| unsafe { ffi::infer_g3_xprep_bytes(k as i32, r as i32) } as usize;
         let xp_a = DevBuf::new(xpb(2 * n_embd).max(xpb(hd)).max(xpb(n_embd)));
-        let xp_b = DevBuf::new(xpb(n_ff));
+        let xp_b = DevBuf::new(xpb(dims.n_ff));
         // Attention の作業場は最大の形で取っておく
         let mut ap = AttnParams::new(&ash);
         ap.n_seq = r as i32;
         ap.n_tok = r as i32;
         ap.max_q_len = r as i32;
-        ap.max_kv = opts.max_ctx as i32;
+        ap.max_kv = (bt_ld * attn::PAGE).min(opts.max_ctx) as i32;
         let mut wsb = 0usize;
         for ns in 1..=r {
             for nq in 1..=r / ns {
@@ -689,7 +773,7 @@ impl MtpHead {
         // 上位 k の作業場は行の数で split の数が変わるので、1..32 行の最大で
         let tkb = (1..=r).map(|n| unsafe { kffi::infer_mtp_topk_ws_bytes(n_vocab as i32, n as i32, opts.topk as i32) }).max().unwrap() as usize;
         let topk_ws = DevBuf::new(tkb);
-        let meta = Meta::new(r, pages_per_slot, opts.slots);
+        let meta = Meta::new(r, bt_ld, opts.slots);
         let fb = |n: usize| DevBuf::new(n * 4);
         let slots = opts.slots;
         Ok(MtpHead {
@@ -697,6 +781,10 @@ impl MtpHead {
             dims,
             ash,
             pages_per_slot,
+            win,
+            ring_pages,
+            bt_ld,
+            valid_lo: vec![0; opts.slots],
             kc,
             vc,
             cat: fb(r * 2 * n_embd),
@@ -707,7 +795,7 @@ impl MtpHead {
             vv: fb(r * kvd),
             q16: DevBuf::new(r * hd * 2),
             ao: fb(r * hd),
-            hout: [fb(r * n_embd), fb(r * n_embd)],
+            hout: [fb(r * hw), fb(r * hw)],
             cur: 0,
             hsel: fb(r * n_embd),
             logits: fb(r * n_vocab),
@@ -719,13 +807,13 @@ impl MtpHead {
             top_v: fb(r * MAX_TOPK),
             top_l: fb(CHAIN * r),
             meta,
-            meta_ch: [Meta::new(r, pages_per_slot, opts.slots), Meta::new(r, pages_per_slot, opts.slots)],
+            meta_ch: [Meta::new(r, bt_ld, opts.slots), Meta::new(r, bt_ld, opts.slots)],
             draft_ids_dev: None,
             chain: std::env::var("TACHYON_NO_MTP_CHAIN").map_or(true, |v| v != "1"),
             hcap_shadow: std::env::var("TACHYON_HCAP_SHADOW").map_or(false, |v| v == "1"),
             gp_dev: DevBuf::new(G_STAGES * MAX_ROWS * std::mem::size_of::<GParam>()),
             gkey: DevBuf::new(G_STAGES * MAX_ROWS * 8),
-            pend: fb(slots * n_embd),
+            pend: fb(slots * hw),
             pend_pos: vec![None; slots],
             committed: vec![0; slots],
             slot_of: HashMap::new(),
@@ -743,7 +831,126 @@ impl MtpHead {
             log: None,
             n_forward: 0,
             n_rows: 0,
+            q4: None,
+            hw,
         })
+    }
+
+    /// Qwen4 の MTP（tools/qwen4_convert.py --mtp-out の GGUF・blk.0.* と mtp_*・hc_out_*）。埋め込み・出力は本体の物（share）
+    pub fn load_q4(g: &Model, opts: MtpOpts, share: Shared) -> Result<MtpHead, String> {
+        if g.arch() != "qwen4moe" || g.hp_u32("mtp") != Some(1) {
+            return Err("Qwen4 の MTP の GGUF ではない（qwen4moe.mtp が無い）".into());
+        }
+        let hp = |k: &str| g.hp_u32(k).ok_or_else(|| format!("GGUF に qwen4moe.{k} が無い"));
+        let n_embd = hp("embedding_length")? as usize;
+        let (n_head, n_head_kv, head_dim) = (hp("attention.head_count")? as usize, hp("attention.head_count_kv")? as usize, hp("attention.key_length")? as usize);
+        let eps = g.hp_f32("attention.layer_norm_rms_epsilon").ok_or("eps が無い")?;
+        let n_rot = hp("rope.dimension_count")? as usize;
+        let theta = g.hp_f32("rope.freq_base").ok_or("rope.freq_base が無い")?;
+        let sec = g.hp_arr_i64("rope.dimension_sections").unwrap_or_default();
+        let mut sections = [0i32; 4];
+        for (i, x) in sec.iter().take(4).enumerate() {
+            sections[i] = *x as i32;
+        }
+        let ash = attn::Shape { h: n_head, hkv: n_head_kv, n_rot, sections, theta, eps, yarn: attn::yarn_for(n_rot, theta, attn::gguf_rope_scaling(g)) };
+        let (gc, lr) = (hp("hc.count")? as usize, hp("hc.lowrank")? as usize);
+        let gm = |s: &str| -> Result<G3Mat, String> { G3Mat::load(&g.get(s).ok_or_else(|| format!("テンソルが無い: {s}"))?) };
+        let embd = share.embd.ok_or("Qwen4 の MTP は本体の埋め込みを借りる")?;
+        let output = share.output.ok_or("Qwen4 の MTP は本体の出力を借りる")?;
+        let dummy = || G3Mat::borrow(null(), 0, 0, 0);
+        let p = |s: &str| format!("blk.0.{s}");
+        let n_exp = hp("expert_count")? as usize;
+        let kk = hp("expert_used_count")? as usize;
+        let ff = hp("expert_feed_forward_length")? as usize;
+        let n_ff = hp("expert_shared_feed_forward_length")? as usize;
+        let rt = g.get(&p("ffn_gate_inp.weight")).ok_or("ffn_gate_inp が無い")?;
+        let rs = g.get(&p("ffn_gate_inp_shexp.weight")).ok_or("ffn_gate_inp_shexp が無い")?;
+        if rt.ggml_type != 0 || rs.ggml_type != 0 || rt.k() != n_embd || rt.n_rows() != n_exp || rs.n_elems() != n_embd {
+            return Err("MTP のルーターの形・型（f32 [n_exp][n_embd]）が違う".into());
+        }
+        let mut rb = rt.bytes.to_vec();
+        rb.extend_from_slice(rs.bytes);
+        let (ge, ue, de) = (gm(&p("ffn_gate_exps.weight"))?, gm(&p("ffn_up_exps.weight"))?, gm(&p("ffn_down_exps.weight"))?);
+        let st = |m: &G3Mat, k: usize, n: usize| -> Result<i64, String> {
+            let b = unsafe { ffi::infer_g3_bytes(m.t, k as i32, n as i32) };
+            if b <= 0 { Err("g3 の大きさ".into()) } else { Ok(b) }
+        };
+        let (es_gu, es_d) = (st(&ge, n_embd, ff)?, st(&de, ff, n_embd)?);
+        let r = MAX_ROWS;
+        let rr = r * kk;
+        let fb = |n: usize| DevBuf::new(n * 4);
+        let moe = MtpMoe {
+            router: DevBuf::from_bytes(&rb),
+            gate: ge,
+            up: ue,
+            down: de,
+            n_exp,
+            k: kk,
+            ff,
+            es_gu,
+            es_d,
+            rl: fb(r * (n_exp + 1)),
+            ids: fb(rr),
+            wts: fb(rr),
+            jr0: fb(rr),
+            jcnt: fb(rr),
+            xidx: fb(rr),
+            yg: fb(rr * ff),
+            yu: fb(rr * ff),
+            hh: fb(rr * ff),
+            hp: DevBuf::new(unsafe { ffi::infer_g3_xprep_bytes(ff as i32, rr as i32) } as usize),
+            o: fb(rr * n_embd),
+            sh: fb(r * n_embd),
+        };
+        let w = MtpWeights {
+            eh_proj: dummy(),
+            attn_q: gm(&p("attn_q.weight"))?,
+            attn_k: gm(&p("attn_k.weight"))?,
+            attn_v: gm(&p("attn_v.weight"))?,
+            attn_output: gm(&p("attn_output.weight"))?,
+            ffn_gate: gm(&p("ffn_gate_shexp.weight"))?,
+            ffn_up: gm(&p("ffn_up_shexp.weight"))?,
+            ffn_down: gm(&p("ffn_down_shexp.weight"))?,
+            attn_norm: DevBuf::new(16),
+            post_norm: DevBuf::new(16),
+            q_norm: norm_w(g, &p("attn_q_norm.weight"))?,
+            k_norm: norm_w(g, &p("attn_k_norm.weight"))?,
+            enorm: DevBuf::new(16),
+            hnorm: DevBuf::new(16),
+            head_norm: DevBuf::new(16),
+            embd,
+            output,
+            moe: Some(moe),
+        };
+        let n_vocab = w.output.n;
+        let dims = Dims { n_embd, n_head, n_head_kv, head_dim, n_ff, n_vocab, eps, il: 0 };
+        let hw = gc * n_embd;
+        let q4 = Q4Mtp {
+            g: gc,
+            lr,
+            fc_e: gm("mtp_fc_e.weight")?,
+            fc_h: gm("mtp_fc_h.weight")?,
+            norm_e: norm_w(g, "mtp_norm_e.weight")?,
+            norm_h: norm_w(g, "mtp_norm_h.weight")?,
+            hc_attn: q4m::hc_load(g, "blk.0.hc_attn", true),
+            hc_ffn: q4m::hc_load(g, "blk.0.hc_ffn", true),
+            hc_out: q4m::hc_load(g, "hc_out", false),
+            hb: HcBufs::new(gc, n_embd, lr, r),
+            r: fb(r * hw),
+            hin: fb(r * hw),
+            hn: fb(r * hw),
+            hh: fb(r * hw),
+            eraw: fb(r * n_embd),
+            en: fb(r * n_embd),
+            e: fb(r * n_embd),
+            xa: fb(r * n_embd),
+            bo: fb(r * n_embd),
+            xf: fb(r * n_embd),
+        };
+        let mut h = Self::assemble(w, dims, ash, opts, hw)?;
+        h.q4 = Some(q4);
+        h.gemm_catchup = false;
+        Ok(h)
     }
 
     /// 下書きの lm_head を ids の語だけに絞る（g の output.weight から。topk = 1 の argmax の下書きでだけ使う）
@@ -789,12 +996,12 @@ impl MtpHead {
 
     /// 最後の forward の h' の行 i の番地
     pub fn hout_ptr(&self, i: usize) -> *const f32 {
-        unsafe { self.hout[self.cur].f32p().add(i * self.dims.n_embd) }
+        unsafe { self.hout[self.cur].f32p().add(i * self.hw) }
     }
 
     /// 最後の forward の h' の行（答え合わせ用）
     pub fn hout_rows(&self, n: usize) -> Vec<f32> {
-        let e = self.dims.n_embd;
+        let e = self.hw;
         let mut v = vec![0f32; n * e];
         cuda::check(unsafe { ffi::cudaMemcpy(v.as_mut_ptr().cast(), self.hout[self.cur].ptr, n * e * 4, 2) }, "hout D2H");
         v
@@ -832,7 +1039,7 @@ impl MtpHead {
     }
 
     fn pend_ptr(&self, slot: usize) -> *mut f32 {
-        unsafe { self.pend.f32p().add(slot * self.dims.n_embd) }
+        unsafe { self.pend.f32p().add(slot * self.hw) }
     }
 
     /// 1 回の MTP（rows ≤ 32 行）。行は升ごとに続いた位置で並べる（升の塊が Attention の列になる）。
@@ -889,6 +1096,7 @@ impl MtpHead {
         // 列（升の塊）に分ける
         let mut q_start = vec![0i32];
         let mut kv_len = vec![];
+        let mut kst = vec![];
         let mut bt: Vec<i32> = vec![];
         let mut max_q = 0usize;
         let mut max_kv = 0usize;
@@ -906,10 +1114,14 @@ impl MtpHead {
                 return Err(format!("forward: 升 {} の行が離れている", r.slot));
             }
             q_start.push(j as i32);
-            kv_len.push((rows[j - 1].pos + 1) as i32);
-            bt.extend((0..self.pages_per_slot).map(|p| self.page_pad(r.slot, p) as i32));
+            // 窓: 頁 o.. だけを頁表に載せ、位置を 64·o ずらして渡す（KV には RoPE 済みの k が入っているので、ずらしても同じ計算）
+            let (o, ks) = self.window_of(r.slot, r.pos, rows[j - 1].pos + 1);
+            let kvl = rows[j - 1].pos + 1 - o * attn::PAGE;
+            kv_len.push(kvl as i32);
+            kst.push(ks as i32);
+            bt.extend((0..self.bt_ld).map(|p| self.page_pad(r.slot, o + p) as i32));
             max_q = max_q.max(j - i);
-            max_kv = max_kv.max(rows[j - 1].pos + 1);
+            max_kv = max_kv.max(kvl);
             i = j;
         }
         let n_seq = kv_len.len();
@@ -931,18 +1143,24 @@ impl MtpHead {
         m.put_i32(mk, &kv_len);
         m.put_i32(mb, &bt);
         m.put_i32(mg, &gidx);
+        let mks = m.kst;
+        m.put_i32(mks, &kst);
         Ok((Plan { b, n_seq, max_q, max_kv, nw: want.len() }, mb + bt.len() * 4))
     }
 
     /// meta（mi 番。送ってあること）の行を流す。上位 kout を top_* の toff 行目から書く。
     /// feed が Some(ftop) なら、まず top_i の ftop 行目から（meta の feed の行の順で）語を拾って入力の語にする
     fn enq(&mut self, mi: usize, p: &Plan, kout: usize, toff: usize, feed: Option<usize>, goff: Option<usize>) -> Result<(), String> {
+        if self.q4.is_some() {
+            return self.enq_q4(mi, p, kout, toff, feed, goff);
+        }
         let d = self.dims;
         let (e, hd, kvd) = (d.n_embd, d.n_head * d.head_dim, d.n_head_kv * d.head_dim);
         let s: Stream = null_mut();
         let b = p.b;
         let m = if mi == 0 { &self.meta } else { &self.meta_ch[mi - 1] };
         let (mt, mp, ms, mh, mq, mk, mb, mg, mf) = (m.tok, m.pos, m.slot, m.hptr, m.q_start, m.kv_len, m.bt, m.gidx, m.feed);
+        let mks = m.kst;
         let mbase = m.dev.ptr as *mut u8;
         let md = |at: usize| unsafe { mbase.add(at) };
         if let Some(ftop) = feed {
@@ -1012,9 +1230,10 @@ impl MtpHead {
         ap.kc = self.kc.ptr;
         ap.vc = self.vc.ptr;
         ap.block_table = md(mb).cast();
-        ap.bt_ld = self.pages_per_slot as i32;
+        ap.bt_ld = self.bt_ld as i32;
         ap.q_start = md(mq).cast();
         ap.kv_len = md(mk).cast();
+        ap.kv_start = md(mks).cast();
         ap.n_seq = p.n_seq as i32;
         ap.n_tok = bi;
         ap.max_q_len = p.max_q as i32;
@@ -1082,10 +1301,208 @@ impl MtpHead {
         Ok(())
     }
 
+    /// Qwen4 の MTP の 1 回（enq と同じ形の入出力。KV は位置 pos に書く。h' = R''（混ぜる前の残差 4 本）を hout へ）
+    fn enq_q4(&mut self, mi: usize, p: &Plan, kout: usize, toff: usize, feed: Option<usize>, goff: Option<usize>) -> Result<(), String> {
+        let d = self.dims;
+        let (e, hd, kvd) = (d.n_embd, d.n_head * d.head_dim, d.n_head_kv * d.head_dim);
+        let s: Stream = null_mut();
+        let b = p.b;
+        let bi = b as i32;
+        let m = if mi == 0 { &self.meta } else { &self.meta_ch[mi - 1] };
+        let (mt, mp, ms, mh, mq, mk, mb, mg, mf) = (m.tok, m.pos, m.slot, m.hptr, m.q_start, m.kv_len, m.bt, m.gidx, m.feed);
+        let mks = m.kst;
+        let mbase = m.dev.ptr as *mut u8;
+        let md = |at: usize| unsafe { mbase.add(at) };
+        if let Some(ftop) = feed {
+            let map = self.draft_ids_dev.as_ref().filter(|_| self.trace.is_none()).map_or(null(), |x| x.ptr as *const i32);
+            ck(
+                unsafe { kffi::infer_mtp_feed((self.top_i.ptr as *const i32).add(ftop * kout), kout as i32, md(mf).cast(), map, b as i32, md(mt).cast(), s) },
+                "mtp feed",
+            )?;
+        }
+        let w = &self.w;
+        let q = self.q4.as_ref().unwrap();
+        let (g, lr, hw) = (q.g, q.lr, self.hw);
+        let g3 = |mat: &G3Mat, xp: &DevBuf, y: *mut f32, rows: i32| -> Result<(), String> {
+            ck(unsafe { ffi::infer_g3_gemv(mat.t, mat.ptr, mat.k as i32, mat.n as i32, xp.ptr, y, rows, 0, 0, s) }, "g3 gemv")
+        };
+        let xprep = |x: *const f32, k: usize, xp: &DevBuf, rows: i32| -> Result<(), String> {
+            ck(unsafe { ffi::infer_g3_xprep(x, k as i32, rows, xp.ptr, s) }, "g3 xprep")
+        };
+        // 入口: e = fc_e(RMSNorm(embed)·w_e)、hn = RMSNorm_全体(h)·w_h、H = fc_h(hn の 4 本)、R' = H + e
+        ck(unsafe { kffi::infer_m_embed(w.embd.qtype, w.embd.ptr, e as i32, md(mt).cast(), bi, q.eraw.f32p(), s) }, "mtp embed")?;
+        ck(unsafe { kffi::infer_mtp_rmsnorm(q.eraw.f32p(), e as i64, q.norm_e.f32p(), e as i32, bi, d.eps, q.en.f32p(), e as i64, s) }, "rms e")?;
+        xprep(q.en.f32p(), e, &self.xp_a, bi)?;
+        g3(&q.fc_e, &self.xp_a, q.e.f32p(), bi)?;
+        ck(unsafe { q4m::infer_q4mtp_gather(md(mh).cast(), hw as i32, bi, q.hin.f32p(), s) }, "mtp h")?;
+        ck(unsafe { kffi::infer_mtp_rmsnorm(q.hin.f32p(), hw as i64, q.norm_h.f32p(), hw as i32, bi, d.eps, q.hn.f32p(), hw as i64, s) }, "rms h")?;
+        let mut r0 = 0;
+        while r0 < g * b {
+            let n = (g * b - r0).min(MAX_ROWS);
+            xprep(unsafe { q.hn.f32p().add(r0 * e) }, e, &self.xp_a, n as i32)?;
+            g3(&q.fc_h, &self.xp_a, unsafe { q.hh.f32p().add(r0 * e) }, n as i32)?;
+            r0 += n;
+        }
+        ck(unsafe { q4m::infer_q4mtp_addrep(q.hh.f32p(), q.e.f32p(), g as i32, e as i32, bi, q.r.f32p(), s) }, "mtp R")?;
+        // Attention（ゲートつき残差の前半 → q・k・v → RoPE・KV → Attention → o → 後半）
+        q4m::hc_pre_raw(&q.hc_attn, g, e, lr, d.eps, q.r.f32p(), b, &q.hb, q.xa.f32p(), s);
+        xprep(q.xa.f32p(), e, &self.xp_a, bi)?;
+        {
+            let qt = [w.attn_q.t, w.attn_k.t, w.attn_v.t];
+            let wp = [w.attn_q.ptr, w.attn_k.ptr, w.attn_v.ptr];
+            let ns = [w.attn_q.n as i32, w.attn_k.n as i32, w.attn_v.n as i32];
+            let ys = [self.qf.f32p(), self.kk.f32p(), self.vv.f32p()];
+            ck(unsafe { ffi::infer_g3_gemv_multi(3, qt.as_ptr(), wp.as_ptr(), ns.as_ptr(), ys.as_ptr(), e as i32, self.xp_a.ptr, bi, 0, 0, s) }, "g3 qkv")?;
+        }
+        let mut rp = RopeParams::new(&self.ash);
+        rp.q = self.qf.f32p();
+        rp.k = self.kk.f32p();
+        rp.v = self.vv.f32p();
+        rp.q_ld = (2 * hd) as i64;
+        rp.k_ld = kvd as i64;
+        rp.v_ld = kvd as i64;
+        rp.q_norm = w.q_norm.f32p();
+        rp.k_norm = w.k_norm.f32p();
+        rp.pos = md(mp).cast();
+        rp.slot = md(ms).cast();
+        rp.q_out = self.q16.ptr;
+        rp.kc = self.kc.ptr;
+        rp.vc = self.vc.ptr;
+        rp.n = bi;
+        attn::rope(&rp, s)?;
+        if p.nw == 0 && feed.is_none() {
+            // 追いつき（logits も次の段の h' も要らない）: MTP の層の KV を書けば足りる（Attention の後ろは誰も読まない）
+            self.n_forward += 1;
+            self.n_rows += b;
+            return Ok(());
+        }
+        let mut ap = AttnParams::new(&self.ash);
+        ap.q = self.q16.ptr;
+        ap.gate = unsafe { self.qf.f32p().add(d.head_dim) };
+        ap.gate_ld = (2 * hd) as i64;
+        ap.gate_hs = (2 * d.head_dim) as i64;
+        ap.kc = self.kc.ptr;
+        ap.vc = self.vc.ptr;
+        ap.block_table = md(mb).cast();
+        ap.bt_ld = self.bt_ld as i32;
+        ap.q_start = md(mq).cast();
+        ap.kv_len = md(mk).cast();
+        ap.kv_start = md(mks).cast();
+        ap.n_seq = p.n_seq as i32;
+        ap.n_tok = bi;
+        ap.max_q_len = p.max_q as i32;
+        ap.max_kv = p.max_kv as i32;
+        ap.out = self.ao.ptr;
+        ap.ws = self.attn_ws.f32p();
+        ap.ws_bytes = self.attn_ws.len as i64;
+        attn::attn(&ap, s)?;
+        xprep(self.ao.f32p(), hd, &self.xp_a, bi)?;
+        g3(&w.attn_output, &self.xp_a, q.bo.f32p(), bi)?;
+        q4m::hc_post_raw(q.r.f32p(), q.bo.f32p(), &q.hb, g, e, b, s);
+        // MoE
+        q4m::hc_pre_raw(&q.hc_ffn, g, e, lr, d.eps, q.r.f32p(), b, &q.hb, q.xa.f32p(), s);
+        self.moe_q4(q.xa.f32p(), q.bo.f32p(), b, s)?;
+        let q = self.q4.as_ref().unwrap();
+        q4m::hc_post_raw(q.r.f32p(), q.bo.f32p(), &q.hb, g, e, b, s);
+        // h' = R''（次の段の隠れ）・最後の混ぜ → lm_head の入口
+        self.cur ^= 1;
+        let ho = self.hout[self.cur].ptr;
+        ck(unsafe { kffi::cudaMemcpyAsync(ho, q.r.ptr, b * hw * 4, 3, s) }, "h' の写し")?;
+        q4m::hc_pre_raw(&q.hc_out, g, e, lr, d.eps, q.r.f32p(), b, &q.hb, q.xf.f32p(), s);
+        self.n_forward += 1;
+        self.n_rows += b;
+        if p.nw == 0 {
+            return Ok(());
+        }
+        let nw = p.nw as i32;
+        ck(unsafe { kffi::infer_mtp_gather(q.xf.f32p(), e as i64, md(mg).cast(), e as i32, nw, self.hsel.f32p(), s) }, "gather")?;
+        xprep(self.hsel.f32p(), e, &self.xp_a, nw)?;
+        let outm = match &self.draft_vocab {
+            Some((m, _)) if self.trace.is_none() => m,
+            _ => &self.w.output,
+        };
+        g3(outm, &self.xp_a, self.logits.f32p(), nw)?;
+        let v = outm.n;
+        ck(
+            unsafe {
+                kffi::infer_mtp_topk(
+                    self.logits.f32p(), v as i32, v as i64, nw, kout as i32, self.topk_ws.ptr, self.topk_ws.len as i64,
+                    (self.top_i.ptr as *mut i32).add(toff * kout), self.top_v.f32p().add(toff * kout), self.top_l.f32p().add(toff), s,
+                )
+            },
+            "topk",
+        )?;
+        if let Some(go) = goff {
+            let map = self.draft_ids_dev.as_ref().filter(|_| self.draft_vocab.is_some() && self.trace.is_none()).map_or(null(), |x| x.ptr as *const i32);
+            let sz = std::mem::size_of::<GParam>();
+            ck(
+                unsafe {
+                    kffi::infer_mtp_gumbel(
+                        self.logits.f32p(), v as i32, v as i64, nw, map, (self.gp_dev.ptr as *const u8).add(go * sz).cast(),
+                        (self.gkey.ptr as *mut u8).add(go * 8).cast(), kout as i32, (self.top_i.ptr as *mut i32).add(toff * kout), s,
+                    )
+                },
+                "gumbel",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Qwen4 の MTP の MoE: out [rows][d] = Σ w_j·down_e(SiLU(gate_e x)·up_e x) + sigmoid(g·x)·shared(x)（x はブロックの入口・正規化しない）
+    fn moe_q4(&self, x: *const f32, out: *mut f32, rows: usize, s: Stream) -> Result<(), String> {
+        let w = &self.w;
+        let m = w.moe.as_ref().unwrap();
+        let d = self.dims;
+        let (e, ne, kk, ff, sff) = (d.n_embd, m.n_exp, m.k, m.ff, d.n_ff);
+        let b = rows;
+        let bi = b as i32;
+        let nj = b * kk;
+        ck(unsafe { kffi::cudaMemsetAsync(out.cast(), 0, b * e * 4, s) }, "moe の出口を 0 に")?;
+        ck(unsafe { ffi::infer_g3_xprep(x, e as i32, bi, self.xp_a.ptr, s) }, "g3 xprep")?;
+        ck(unsafe { kffi::infer_moe_router(m.router.f32p(), e as i32, (ne + 1) as i32, x, e as i64, bi, m.rl.f32p(), s) }, "moe router")?;
+        ck(
+            unsafe {
+                kffi::infer_moe_topk(m.rl.f32p(), (ne + 1) as i64, ne as i32, kk as i32, bi, m.ids.ptr.cast(), m.wts.f32p(), m.jr0.ptr.cast(), m.jcnt.ptr.cast(),
+                                     m.xidx.ptr.cast(), s)
+            },
+            "moe topk",
+        )?;
+        ck(
+            unsafe {
+                ffi::infer_g3_swiglu(w.ffn_gate.t, w.ffn_gate.ptr, w.ffn_up.t, w.ffn_up.ptr, e as i32, sff as i32, self.xp_a.ptr, null_mut(), self.xp_b.ptr, bi, s)
+            },
+            "g3 swiglu（共有）",
+        )?;
+        ck(unsafe { ffi::infer_g3_gemv(w.ffn_down.t, w.ffn_down.ptr, sff as i32, e as i32, self.xp_b.ptr, m.sh.f32p(), bi, 0, 0, s) }, "共有の down")?;
+        let (gq, gw, ges, gn, gy) = ([m.gate.t, m.up.t], [m.gate.ptr, m.up.ptr], [m.es_gu, m.es_gu], [ff as i32, ff as i32], [m.yg.f32p(), m.yu.f32p()]);
+        ck(
+            unsafe {
+                kffi::infer_g3_moe_gemv(2, gq.as_ptr(), gw.as_ptr(), ges.as_ptr(), gn.as_ptr(), gy.as_ptr(), e as i32, self.xp_a.ptr, bi, m.xidx.ptr.cast(),
+                                        m.ids.ptr.cast(), m.jr0.ptr.cast(), m.jcnt.ptr.cast(), nj as i32, 1, s)
+            },
+            "moe gate・up",
+        )?;
+        ck(unsafe { kffi::infer_moe_swiglu(m.yg.f32p(), m.yu.f32p(), (nj * ff) as i64, m.hh.f32p(), s) }, "moe swiglu")?;
+        ck(unsafe { ffi::infer_g3_xprep(m.hh.f32p(), ff as i32, nj as i32, m.hp.ptr, s) }, "moe xprep")?;
+        let (dq, dw, des, dn, dy) = ([m.down.t], [m.down.ptr], [m.es_d], [e as i32], [m.o.f32p()]);
+        ck(
+            unsafe {
+                kffi::infer_g3_moe_gemv(1, dq.as_ptr(), dw.as_ptr(), des.as_ptr(), dn.as_ptr(), dy.as_ptr(), ff as i32, m.hp.ptr, nj as i32, null(),
+                                        m.ids.ptr.cast(), m.jr0.ptr.cast(), m.jcnt.ptr.cast(), nj as i32, 1, s)
+            },
+            "moe down",
+        )?;
+        ck(
+            unsafe { kffi::infer_moe_combine(out, e as i32, bi, kk as i32, m.wts.f32p(), m.o.f32p(), null(), m.sh.f32p(), m.rl.f32p().add(ne), (ne + 1) as i64, s) },
+            "moe combine",
+        )?;
+        Ok(())
+    }
+
     /// 頭の n_ch 段（1 段目 = rows0 の want0 の行、2 段目から = 列ごとに 1 行）を、手元に戻らず 1 回で流す（argmax の下書き・kout = 1）。
     /// 2 段目からの行は run の段の決まりと同じ（k > j の列を head の順に）。語は前の段の 1 位を GPU の上で拾う
     fn chain_run(&mut self, rows0: &[Row], want0: &[usize], heads: &[Row], asks: &[DraftAsk], n_ch: usize) -> Result<Vec<Vec<TopRow>>, String> {
-        let e = self.dims.n_embd;
+        let e = self.hw;
         let (p0, n0) = self.plan(0, rows0, want0, 1)?;
         let mut plans = vec![(p0, n0)];
         let mut buf = self.cur ^ 1; // 1 段目が書く h' の置き場
@@ -1304,8 +1721,11 @@ impl MtpHead {
         }
         let d = self.dims;
         let (e, hd, kvd, ff) = (d.n_embd, d.n_head * d.head_dim, d.n_head_kv * d.head_dim, d.n_ff);
-        let pps = self.pages_per_slot;
+        let pps = self.bt_ld;
         let gr = GEMM_ROWS;
+        // 窓（plan と同じ）: 頁表は頁 wo から・位置は 64·wo ずらす
+        let (wo, wks) = self.window_of(r0.slot, r0.pos, r0.pos + n);
+        let wsh = wo * attn::PAGE;
         if mtp_moe_gemm_on() && self.moe_big.is_none() {
             if let Some(m) = self.w.moe.as_ref() {
                 let rr = gr * m.k;
@@ -1326,7 +1746,7 @@ impl MtpHead {
             }
         }
         let kvrow: Vec<i32> = rows.iter().map(|r| (self.page(r.slot, r.pos / attn::PAGE) * attn::PAGE + r.pos % attn::PAGE) as i32).collect();
-        let btv: Vec<i32> = (0..pps).map(|p| self.page_pad(r0.slot, p) as i32).collect();
+        let btv: Vec<i32> = (0..pps).map(|p| self.page_pad(r0.slot, wo + p) as i32).collect();
         let rpos: Vec<i32> = rows.iter().map(|r| self.rope_pos(r.slot, r.pos)).collect();
         let big = self.big.get_or_insert_with(|| Big {
             meta: DevBuf::new(gr * 4 * 3 + gr * 8 + 16 + pps * 4 + 64),
@@ -1356,7 +1776,8 @@ impl MtpHead {
         }
         put(&mut host, o_qs, 0);
         put(&mut host, o_qs + 4, n as i32);
-        put(&mut host, o_kl, (r0.pos + n) as i32);
+        put(&mut host, o_kl, (r0.pos + n - wsh) as i32);
+        put(&mut host, o_kl + 4, wks as i32);
         for p in 0..pps {
             put(&mut host, o_bt + 4 * p, btv[p]);
         }
@@ -1425,10 +1846,11 @@ impl MtpHead {
         ap.bt_ld = pps as i32;
         ap.q_start = md(o_qs).cast();
         ap.kv_len = md(o_kl).cast();
+        ap.kv_start = md(o_kl + 4).cast();
         ap.n_seq = 1;
         ap.n_tok = ni;
         ap.max_q_len = ni;
-        ap.max_kv = (r0.pos + n) as i32;
+        ap.max_kv = (r0.pos + n - wsh) as i32;
         ap.kv_chunk = 0;
         ap.out = big.o16.ptr;
         ap.out_f16 = 1;
@@ -1455,6 +1877,9 @@ impl MtpHead {
 
     /// 頁表の埋め（持っていない頁は 0。Attention は kv_len より後ろを読まない）
     fn page_pad(&self, slot: usize, idx: usize) -> usize {
+        if self.win > 0 {
+            return slot * self.ring_pages + idx % self.ring_pages;
+        }
         match self.ext_pages.get(slot) {
             Some(v) if !v.is_empty() => v.get(idx).copied().unwrap_or(0) as usize,
             _ => slot * self.pages_per_slot + idx,
@@ -1463,13 +1888,33 @@ impl MtpHead {
 
     /// 升 slot の頁 idx の通し番号（書く所。set_pages で渡されていればその頁表、無ければ決め打ちの並び）
     fn page(&self, slot: usize, idx: usize) -> usize {
+        if self.win > 0 {
+            return slot * self.ring_pages + idx % self.ring_pages;
+        }
         match self.ext_pages.get(slot) {
             Some(v) if !v.is_empty() => *v.get(idx).unwrap_or_else(|| panic!("MTP の升 {slot} の頁 {idx} が無い（本体の頁を先に取ること）")) as usize,
             _ => slot * self.pages_per_slot + idx,
         }
     }
 
-    /// 頁 page の MTP の KV の置き場（K・V。頭の控えを RAM の段に写す・戻す。hostcache）
+    /// 窓のとき: 升 slot の行 [first, kv_end) の Attention が見る頁の頭 o（頁表を o からにして位置を 64·o ずらす）と、
+    /// ずらした後の key の下限（輪に本物が無い所を見ない）。窓でなければ (0, 0)
+    fn window_of(&self, slot: usize, first: usize, kv_end: usize) -> (usize, usize) {
+        if self.win == 0 {
+            return (0, 0);
+        }
+        // どの行も自分の位置は見える（lo ≤ first）。行の数は窓より少ないので kv_end − win ≤ first
+        let lo = kv_end.saturating_sub(self.win).max(self.valid_lo[slot]).min(first);
+        let o = lo / attn::PAGE;
+        (o, lo - o * attn::PAGE)
+    }
+
+    /// MTP の KV が窓（升ごとの輪）か。窓なら本体の頁の番号の置き場は無い（頭の控えの RAM の段に MTP の KV を写さない）
+    pub fn windowed(&self) -> bool {
+        self.win > 0
+    }
+
+    /// 頁 page の MTP の KV の置き場（K・V。頭の控えを RAM の段に写す・戻す。hostcache）。窓のときは使わない（windowed）
     pub fn kv_page_spans(&self, page: u32) -> [(*mut u8, usize); 2] {
         let pb = self.ash.page_bytes(false);
         let off = page as usize * pb;
@@ -1491,11 +1936,69 @@ impl MtpHead {
         Ok(())
     }
 
+    /// 窓のとき、頭の控えに写す尻尾の大きさ（バイト。tail 語 ＋ 1 頁ぶんの K・V）。窓でなければ 0
+    pub fn tail_bytes(&self, tail: usize) -> usize {
+        if self.win == 0 {
+            return 0;
+        }
+        (tail.min(self.win) / attn::PAGE + 1) * 2 * self.ash.page_bytes(false)
+    }
+
+    /// 窓の控え（q4-offload）: 列 seq の輪から、位置 l の前の尻尾（最大 tail 語・頁の頭から）を dst（tail_bytes の大きさ・[頁][K|V]）へ。
+    /// 写した所の下限 lo（頁の頭）を返す。写せる物が無ければ l（輪が先へ進んで上書きした・MTP がまだ l まで書いていない・窓でない）
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn save_window(&self, seq: SeqId, l: usize, tail: usize, dst: *mut u8) -> usize {
+        let Some(&s) = self.slot_of.get(&seq) else { return l };
+        if self.win == 0 || l == 0 || self.committed[s] < l {
+            return l;
+        }
+        let pg = attn::PAGE;
+        // 輪に残っている頁: 書いた一番後ろ（下書きの行は確定より 16 語先まで）の頁から ring_pages − 2 頁前まで
+        let hi = self.committed[s].max(l) + 16;
+        let ring_lo = ((hi - 1) / pg + 2).saturating_sub(self.ring_pages) * pg;
+        let lo = l.saturating_sub(tail.min(self.win)).max(self.valid_lo[s]).max(ring_lo).div_ceil(pg) * pg;
+        if lo >= l {
+            return l;
+        }
+        let pb = self.ash.page_bytes(false);
+        for (n, k) in (lo / pg..l.div_ceil(pg)).enumerate() {
+            let src = self.page(s, k) * pb;
+            unsafe {
+                cuda::check(ffi::cudaMemcpy(dst.add(2 * n * pb).cast(), self.kc.ptr.cast::<u8>().add(src).cast(), pb, 3), "MTP の窓の控え（K）");
+                cuda::check(ffi::cudaMemcpy(dst.add((2 * n + 1) * pb).cast(), self.vc.ptr.cast::<u8>().add(src).cast(), pb, 3), "MTP の窓の控え（V）");
+            }
+        }
+        lo
+    }
+
+    /// 窓の戻し: save_window で写した [lo, l) を列 seq の輪へ戻し、lo より後ろを見えるようにする（set_prefix の後に）
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn load_window(&mut self, seq: SeqId, l: usize, lo: usize, src: *const u8) -> Result<(), String> {
+        let s = self.slot(seq)?;
+        if self.win == 0 || lo >= l || lo % attn::PAGE != 0 || l - lo > self.win + attn::PAGE {
+            return Ok(());
+        }
+        let pb = self.ash.page_bytes(false);
+        for (n, k) in (lo / attn::PAGE..l.div_ceil(attn::PAGE)).enumerate() {
+            let dst = self.page(s, k) * pb;
+            unsafe {
+                cuda::check(ffi::cudaMemcpy(self.kc.ptr.cast::<u8>().add(dst).cast(), src.add(2 * n * pb).cast(), pb, 3), "MTP の窓の戻し（K）");
+                cuda::check(ffi::cudaMemcpy(self.vc.ptr.cast::<u8>().add(dst).cast(), src.add((2 * n + 1) * pb).cast(), pb, 3), "MTP の窓の戻し（V）");
+            }
+        }
+        self.valid_lo[s] = self.valid_lo[s].min(lo);
+        Ok(())
+    }
+
     /// 頭の使い回し: 列 seq の MTP の KV は 0..len が書いてある（前の依頼の物）として、続きを len から。h は位置 len-1 の本体の h_nextn
     pub fn set_prefix(&mut self, seq: SeqId, len: usize, h: *const f32) -> Result<(), String> {
         let s = self.slot(seq)?;
         if len == 0 || len > self.opts.max_ctx {
             return Err("set_prefix: 長さが変".into());
+        }
+        // 窓: 輪には前の依頼の KV が無い（升が別の列に使われていることがある）ので、len より前は見ない
+        if self.win > 0 {
+            self.valid_lo[s] = len;
         }
         self.committed[s] = len;
         self.save_pend(&[(s, h, len - 1)])
@@ -1510,6 +2013,7 @@ impl MtpHead {
         self.slot_of.insert(seq, s);
         self.pend_pos[s] = None;
         self.committed[s] = 0;
+        self.valid_lo[s] = 0;
         self.media[s].clear();
         Ok(s)
     }
@@ -1530,7 +2034,7 @@ impl MtpHead {
             cuda::check(ffi::cudaMemcpy(self.meta.d(cd).cast(), self.meta.host[cd..].as_ptr().cast(), n * 8, 1), "pend H2D");
             cuda::check(ffi::cudaMemcpy(self.meta.d(cs).cast(), self.meta.host[cs..].as_ptr().cast(), n * 8, 1), "pend H2D");
         }
-        ck(unsafe { kffi::infer_mtp_copy_rows(self.meta.d(cd).cast(), self.meta.d(cs).cast(), self.dims.n_embd as i32, n as i32, null_mut()) }, "pend copy")?;
+        ck(unsafe { kffi::infer_mtp_copy_rows(self.meta.d(cd).cast(), self.meta.d(cs).cast(), self.hw as i32, n as i32, null_mut()) }, "pend copy")?;
         for &(s, _, p) in copy {
             self.pend_pos[s] = Some(p);
         }
@@ -1601,7 +2105,7 @@ impl MtpHead {
     /// 下書きの行を記録する（tops と want は forward に渡した順。logits の行も want の順）
     fn record(&mut self, tops: &[TopRow], want: &[usize]) {
         if let Some(mut tr) = self.trace.take() {
-            let e = self.dims.n_embd;
+            let e = self.hw;
             let n = want.iter().copied().max().map_or(0, |m| m + 1);
             let ho = self.hout_rows(n);
             for (i, t) in tops.iter().enumerate() {
@@ -1717,7 +2221,7 @@ impl Drafter<DevRow> for MtpHead {
                     j += 1;
                 }
                 for c in body[i..j].chunks(GEMM_ROWS) {
-                    if self.gemm_catchup && c.len() > MAX_ROWS {
+                    if self.gemm_catchup && self.q4.is_none() && c.len() > MAX_ROWS {
                         self.forward_gemm(c)?;
                     } else {
                         for c2 in c.chunks(MAX_ROWS) {

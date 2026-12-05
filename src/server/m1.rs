@@ -66,6 +66,8 @@ pub struct M1Config {
     pub verify_rows: usize,
     /// 頭の控えの RAM の段（hostcache。None なら使わない）
     pub host_cache: Option<super::hostcache::HostCacheConfig>,
+    /// q4-offload: MTP の Attention の窓（語。0 なら窓にしない＝前と同じ。mtp::default_window）
+    pub mtp_window: usize,
 }
 
 /// MTP（全部の列で 1 つ。升 = 列の升の番号）
@@ -118,6 +120,11 @@ struct PrefixCache {
     conv: DevBuf,
     /// 位置 len-1 の本体の h_nextn（MTP の続きに要る）
     h: DevBuf,
+    /// q4-offload: QSA の生の k の輪の、控えの位置の未完成の 4 語の塊（全部の層。輪でなければ 1 バイトで使わない）
+    kr: DevBuf,
+    /// q4-offload: MTP の KV が窓のとき、控えの位置の前の尻尾（MtpHead::save_window）と、その下限（無ければ toks の長さ）
+    mtp_kv: DevBuf,
+    mtp_lo: usize,
     valid: bool,
     /// 控えの頁を今も使っている列（終わるまで使い回せない）
     owner: Option<SeqId>,
@@ -136,6 +143,11 @@ pub struct M1Engine {
     host: Option<super::hostcache::HostCache>,
     /// RAM の段から戻した h（MTP の続き。d 個の f32）
     hrest: DevBuf,
+    /// RAM の段の頁の「生の k の輪の塊」の捨て場（最後の半端な頁のほかは写さなくてよい分。q4-offload）
+    kr_trash: DevBuf,
+    /// RAM の段の h の置き場（MTP の窓の尻尾つき: [h | lo | 尻尾]）と尻尾の大きさ（窓でなければ 0）
+    hstage: DevBuf,
+    mtp_tail: usize,
     pc_tick: u64,
     pc_per_account: usize,
     /// 本体の h_nextn: プレフィル・確かめの行 [chunk][d]、まとめたデコードの行 [32][d]
@@ -226,7 +238,13 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
                     Some(p) => Some(gguf::Model::open(p).map_err(|e| format!("{}: {e}", p.display()))?),
                     None => None,
                 };
-                let mut head = MtpHead::load(mg.as_ref().unwrap_or(&g), MtpOpts { slots: n, max_ctx: ctx, topk: 1, kv_pages: kv_tokens / 64 }, share)?;
+                let mopts = MtpOpts { slots: n, max_ctx: ctx, topk: 1, kv_pages: kv_tokens / 64, window: cfg.mtp_window };
+                let mut head = if m.cfg.q4.is_some() {
+                    // Qwen4 の MTP は別の GGUF（tools/qwen4_convert.py --mtp-out）
+                    MtpHead::load_q4(mg.as_ref().ok_or("Qwen4 の MTP には --mtp-gguf が要る")?, mopts, share)?
+                } else {
+                    MtpHead::load(mg.as_ref().unwrap_or(&g), mopts, share)?
+                };
                 if let Some(p) = &cfg.draft_vocab {
                     let txt = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
                     let ids: Vec<u32> = txt
@@ -247,9 +265,10 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
             progress(0.9, "kv");
             let layers = 0..m.cfg.n_layer;
             let seqs = Seq::new_paged(&m.cfg, layers, ctx, n, mtp.is_some(), kv_tokens);
-            let d = m.cfg.d;
+            // MTP に渡す本体の隠れの幅（Qwen4 は残差 4 本）
+            let d = m.hidden_width();
             let pr = mtp.as_ref().map_or(1, |x| x.k + 1);
-            let slots: Vec<Slot> = seqs
+            let mut slots: Vec<Slot> = seqs
                 .into_iter()
                 .map(|seq| Slot {
                     seq,
@@ -281,6 +300,13 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
             let hdec = DevBuf::new(model::GEMV_B_MAX * d * 4);
             let n_pc = if cfg.prefix_cache { cfg.prefix_slots.max(1) } else { 0 };
             let (sa, sb) = slots[0].seq.state_bytes();
+            // 生の k の輪の 1 塊の大きさ（輪でなければ 0）。RAM の段の頁には、最後の半端な頁だけ本物の塊を、ほかの頁は捨て場を当てる
+            let kr_tail = slots[0].seq.kr_tail_span(0).map_or(0, |x| x.1);
+            let kr_trash = DevBuf::new(kr_tail.max(1));
+            // MTP の KV が窓なら、控え（GPU・RAM の段）には窓の尻尾（既定 4,096 語）を別に写す（RAM の段では h の後ろ: [h | lo 16B | 尻尾]）
+            let mtp_tail = mtp.as_ref().map_or(0, |x| x.head.tail_bytes(crate::mtp::default_tail()));
+            let hblob = d * 4 + if mtp_tail > 0 { 16 + mtp_tail } else { 0 };
+            let hstage = DevBuf::new(hblob);
             let pcs: Vec<PrefixCache> = (0..n_pc)
                 .map(|_| PrefixCache {
                     scope: String::new(),
@@ -288,6 +314,9 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
                     state: DevBuf::new(sa),
                     conv: DevBuf::new(sb),
                     h: DevBuf::new(d * 4),
+                    kr: DevBuf::new(kr_tail.max(1)),
+                    mtp_kv: DevBuf::new(mtp_tail.max(1)),
+                    mtp_lo: usize::MAX,
                     valid: false,
                     owner: None,
                     pages: vec![],
@@ -298,16 +327,20 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
                 .collect();
             // 頭の控えの RAM の段: 1 頁 = 本体の Attention の層の K・V ＋ MTP の K・V
             let host = cfg.host_cache.clone().filter(|h| h.cap_bytes > 0).map(|mut hc| {
-                let mut fb: usize = slots[0].seq.kv_page_spans(0).iter().map(|x| x.1).sum();
-                if let Some(x) = mtp.as_ref() {
+                let mut fb: usize = slots[0].seq.kv_page_spans(0).iter().map(|x| x.1).sum::<usize>() + kr_tail;
+                // MTP の KV が窓（升ごとの輪）なら RAM の段には写さない（戻した列は戻した所から MTP の KV を書き直す）
+                if let Some(x) = mtp.as_ref().filter(|x| !x.head.windowed()) {
                     fb += x.head.kv_page_spans(0).iter().map(|x| x.1).sum::<usize>();
                 }
                 if hc.node.is_none() {
                     hc.node = crate::kv::gpu_numa_node(0);
                 }
-                super::hostcache::HostCache::new(hc, fb, (sa, sb, d * 4))
+                super::hostcache::HostCache::new(hc, fb, (sa, sb, hblob))
             });
             let hrest = DevBuf::new(d * 4);
+            // q4-offload: デコードの置き場・1 語の歩のグラフ・デコードだけのカーネルを今取る（前は最初のデコードで。
+            // 長いプレフィルの後に足りずに落ちないよう、GPU の使用の測りと --max-vram-gib の判定に入れる）。列は頭に戻る
+            let dec_bytes = m.warm_decode(&mut slots[0].seq);
             crate::cuda::sync();
             let (f1, _) = model::mem_info();
             let used = gib(tot - f1);
@@ -316,7 +349,7 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
                 "ev": "engine_loaded", "secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "ctx": ctx, "chunk": m.opt.chunk,
                 "max_seqs": n, "kv_tokens": kv_tokens,
                 "weights_gib": gib(m.info.bytes_gpu), "scratch_gib": gib(m.info.scratch_bytes), "seq_gib": gib(slots[0].seq.bytes() * n),
-                "ours_gib": gib(f0 - f1), "gpu_used_gib": used, "gpu_total_gib": gib(tot), "vocab": m.cfg.vocab, "valid_vocab": valid_vocab,
+                "ours_gib": gib(f0 - f1), "gpu_used_gib": used, "dec_mib": (dec_bytes as f64 / 1048576.0).round(), "gpu_total_gib": gib(tot), "vocab": m.cfg.vocab, "valid_vocab": valid_vocab,
                 "mtp_k": mtp.as_ref().map_or(0, |x| x.k), "mtp_gib": mtp.as_ref().map_or(0.0, |x| gib(x.head.vram_bytes())),
                 "mtp_draft_vocab": mtp.as_ref().and_then(|x| x.head.draft_vocab.as_ref()).map_or(0, |(_, ids)| ids.len()),
                 "verify_graph": mtp.as_ref().is_some_and(|x| x.graph),
@@ -326,7 +359,7 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
             if cfg.max_vram_gib > 0.0 && used > cfg.max_vram_gib {
                 return Err(format!("GPU の使用 {used:.2} GiB が上限 {:.1} GiB を超える（--ctx・--kv-tokens・--max-seqs を小さく）", cfg.max_vram_gib));
             }
-            Ok(M1Engine { m, slots, pcs, host, hrest, pc_tick: 0, pc_per_account: cfg.prefix_per_account.max(1), hbuf, hpre, pre: None, async_pre, hdec, gemv_split_max: cfg.gemv_split_max, valid_vocab, poisoned: None, mtp, vis_s: if vision.is_some() { crate::vision::stream_new() } else { std::ptr::null_mut() }, vision, max_ctx: ctx, verify_rows: cfg.verify_rows.max(2), cand_fallback: 0, mask_full: 0 })
+            Ok(M1Engine { m, slots, pcs, host, hrest, hstage, mtp_tail, kr_trash, pc_tick: 0, pc_per_account: cfg.prefix_per_account.max(1), hbuf, hpre, pre: None, async_pre, hdec, gemv_split_max: cfg.gemv_split_max, valid_vocab, poisoned: None, mtp, vis_s: if vision.is_some() { crate::vision::stream_new() } else { std::ptr::null_mut() }, vision, max_ctx: ctx, verify_rows: cfg.verify_rows.max(2), cand_fallback: 0, mask_full: 0 })
         }));
         match r {
             Ok(Ok(e)) => Ok(Box::new(e) as Box<dyn Engine>),
@@ -334,6 +367,35 @@ pub fn loader(cfg: M1Config) -> EngineLoader {
             Err(p) => Err(format!("engine load panicked: {}", panic_msg(p))),
         }
     })
+}
+
+/// 試し（q4-offload）: TACHYON_TRACE_TOP=<file> なら、温度 0 で出した語ごとに、その語を出したロジットの行の指紋（FNV-1a 64・語彙全部の f32 のビット）と
+/// 上位 20 の logprob を 1 行の JSON で足す（窓・輪のあり／なしで、頭の使い回し・RAM の段から戻した後の語までビット一致かを見る）
+fn trace_path() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("TACHYON_TRACE_TOP").ok().filter(|x| !x.is_empty())).as_deref()
+}
+
+/// lg の行 row（幅 v・[0, valid) を見る）の指紋と上位 20 を trace_path へ（slot・pos・語・どの道か）
+fn trace_row(lg: &[f32], v: usize, valid: usize, row: usize, slot: usize, pos: usize, tok: u32, via: &str) {
+    let Some(p) = trace_path() else { return };
+    let x = &lg[row * v..row * v + valid.min(v)];
+    let mut h: u64 = 0xcbf29ce484222325;
+    for f in x {
+        for b in f.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    let m = x.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) as f64;
+    let lse = m + x.iter().map(|&y| (y as f64 - m).exp()).sum::<f64>().ln();
+    let mut idx: Vec<usize> = (0..x.len()).collect();
+    idx.sort_by(|&a, &b| x[b].partial_cmp(&x[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    let top: Vec<(usize, f64)> = idx[..20.min(idx.len())].iter().map(|&i| (i, x[i] as f64 - lse)).collect();
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{}", json!({"slot": slot, "pos": pos, "tok": tok, "via": via, "h": format!("{h:016x}"), "top": top}));
+    }
 }
 
 /// 語の数 → 頁の数
@@ -467,6 +529,10 @@ impl M1Engine {
         s.seq.reset();
         s.seq.give_pages(pages);
         s.seq.load_state(&pc.state, &pc.conv, l);
+        if let Some((dst, n)) = s.seq.kr_tail_span(l) {
+            crate::cuda::check(unsafe { crate::cuda::ffi::cudaMemcpy(dst.cast(), pc.kr.ptr, n, 3) }, "生の k の戻し");
+        }
+        s.seq.set_ple_prev_from(&pc.toks);
         s.fed = pc.toks.clone();
         // 控えを取る位置（手番の頭）が使い回した所の中なら、この列は新しい控えを取らない → 同じ控えを生かしておき、
         // 列が終わったら頁を返してもらう（頭の l 語の KV・状態は書き換わらない）。そうでなければ控えは使い切り
@@ -488,6 +554,10 @@ impl M1Engine {
             let pg = self.slots[i].seq.pages_vec();
             x.head.set_pages(i as u32, &pg)?;
             x.head.set_prefix(i as u32, l, h)?;
+            let pc = &self.pcs[j];
+            if pc.mtp_lo < l {
+                x.head.load_window(i as u32, l, pc.mtp_lo, pc.mtp_kv.ptr.cast())?;
+            }
         }
         Ok(l)
     }
@@ -502,7 +572,7 @@ impl M1Engine {
         self.evict_at(j);
         self.pc_tick += 1;
         let tick = self.pc_tick;
-        let d = self.m.cfg.d;
+        let d = self.m.hidden_width();
         let has_mtp = self.mtp.is_some();
         self.m.sync_prefill();
         let hb = self.hpre.f32p();
@@ -510,6 +580,15 @@ impl M1Engine {
         let pc = &mut self.pcs[j];
         pc.used = tick;
         s.seq.save_state(&pc.state, &pc.conv);
+        // 生の k の輪: 控えの位置の未完成の塊（輪はこの列が先へ進むと上書きされる）
+        if let Some((src, n)) = s.seq.kr_tail_span(s.fed.len()) {
+            crate::cuda::check(unsafe { crate::cuda::ffi::cudaMemcpy(pc.kr.ptr, src.cast(), n, 3) }, "生の k の控え");
+        }
+        // MTP の KV の窓: 控えの位置の前の尻尾（MTP はこの塊まで追いついている）
+        pc.mtp_lo = match self.mtp.as_ref() {
+            Some(x) if self.mtp_tail > 0 => x.head.save_window(i as u32, s.fed.len(), crate::mtp::default_tail(), pc.mtp_kv.ptr.cast()),
+            _ => s.fed.len(),
+        };
         if has_mtp {
             crate::cuda::check(unsafe { crate::cuda::ffi::cudaMemcpy(pc.h.ptr, hb.add(row * d).cast(), d * 4, 3) }, "h の控え");
         }
@@ -530,7 +609,7 @@ impl M1Engine {
 
     fn keep_h(&mut self, off: usize, n: usize) {
         if self.mtp.is_some() {
-            let d = self.m.cfg.d;
+            let d = self.m.hidden_width();
             self.m.out_norm_rows(n, unsafe { self.hpre.f32p().add(off * d) });
         }
     }
@@ -541,7 +620,7 @@ impl M1Engine {
             self.m.sync_prefill();
             if self.mtp.is_some() {
                 self.mtp_pages(i)?;
-                let d = self.m.cfg.d;
+                let d = self.m.hidden_width();
                 let h = Self::rows_at(self.hpre.f32p(), toks.len(), d);
                 self.mtp.as_mut().unwrap().head.run(&[Observe { seq: i as u32, pos0: p0, tokens: &toks, h: &h }], &[])?;
             }
@@ -607,7 +686,7 @@ impl M1Engine {
         }
         if let Some((p0, toks)) = self.slots[i].pend.take() {
             self.mtp_pages(i)?;
-            let d = self.m.cfg.d;
+            let d = self.m.hidden_width();
             let h = Self::rows_at(self.slots[i].pbuf.f32p(), toks.len(), d);
             self.mtp.as_mut().unwrap().head.run(&[Observe { seq: i as u32, pos0: p0, tokens: &toks, h: &h }], &[])?;
         }
@@ -676,6 +755,9 @@ impl M1Engine {
         if it.sampling.is_greedy() && !it.sampling.has_penalty() && it.constraint.is_none() {
             let id = self.m.argmax(1)[0];
             if (id as usize) < self.valid_vocab {
+                if trace_path().is_some() {
+                    trace_row(&self.m.logits(1), self.m.cfg.vocab, self.valid_vocab, 0, i, self.slots[i].seq.pos, id, "prefill");
+                }
                 return Ok(ItemOut::Token(id));
             }
         }
@@ -684,7 +766,7 @@ impl M1Engine {
 
     /// 列 i のデコードの 1 歩を MTP の下書きで: 下書き k 語 → 確かめ → 受け取り → commit
     fn spec_step(&mut self, i: usize, it: &StepItem) -> Result<ItemOut, String> {
-        let d = self.m.cfg.d;
+        let d = self.m.hidden_width();
         let v = self.m.cfg.vocab;
         let valid = self.valid_vocab;
         let p0 = self.slots[i].seq.pos;
@@ -807,6 +889,12 @@ impl M1Engine {
             }
             new = y.expect("最後の行は必ず語を出す");
         }
+        if trace_path().is_some() && sp.is_greedy() {
+            let lg = logits_of(&self.m, n_acc + 1);
+            for j in 0..=n_acc {
+                trace_row(&lg, v, valid, j, i, p0 + 1 + j, if j < n_acc { drafts[j] } else { new }, if t >= 2 { "verify1" } else { "step1" });
+            }
+        }
         // 4. 受け取った分だけ確定
         if t >= 2 {
             if gr && commit_stream() {
@@ -845,7 +933,7 @@ impl M1Engine {
     /// 何人ものデコードの 1 語をまとめて 1 歩（下書きなし）。MTP は毎歩追いつかせる
     fn batch_decode(&mut self, idx: &[(usize, usize)], items: &[StepItem], out: &mut [ItemOut]) -> Result<(), String> {
         let b = idx.len();
-        let d = self.m.cfg.d;
+        let d = self.m.hidden_width();
         let toks: Vec<u32> = idx.iter().map(|&(k, _)| items[k].tokens[0]).collect();
         let p0s: Vec<usize> = idx.iter().map(|&(_, i)| self.slots[i].seq.pos).collect();
         let hd = self.hdec.f32p();
@@ -898,6 +986,14 @@ impl M1Engine {
                 }
             };
         }
+        if trace_path().is_some() {
+            let lg = full.get_or_insert_with(|| self.m.logits_dec(b));
+            for (r, &(k, i)) in idx.iter().enumerate() {
+                if let (true, ItemOut::Token(t)) = (items[k].sampling.is_greedy(), &out[k]) {
+                    trace_row(lg, v, self.valid_vocab, r, i, p0s[r] + 1, *t, "decode");
+                }
+            }
+        }
         // MTP: 列ごとに、見せていない行＋この歩の行
         if self.mtp.is_some() {
             let mut obs_data: Vec<(u32, usize, Vec<u32>, Vec<DevRow>)> = vec![];
@@ -921,7 +1017,7 @@ impl M1Engine {
 
     /// 何人ものデコードを MTP の下書きでまとめて: 下書き（列ごとに k_b 語・1 回の run）→ 確かめ（verify_multi・行は [列][T]）→ 列ごとに受け取り → commit
     fn spec_multi(&mut self, idx: &[(usize, usize)], items: &[StepItem], kb: usize, out: &mut [ItemOut]) -> Result<bool, String> {
-        let d = self.m.cfg.d;
+        let d = self.m.hidden_width();
         let v = self.m.cfg.vocab;
         let valid = self.valid_vocab;
         let nb = idx.len();
@@ -1043,6 +1139,12 @@ impl M1Engine {
                 }
                 new = y.expect("最後の行は必ず語を出す");
             }
+            if trace_path().is_some() && sp.is_greedy() {
+                let lg = full.get_or_insert_with(|| self.m.logits_dec(nb * tq));
+                for j in 0..=n_acc {
+                    trace_row(lg, v, valid, r * tq + j, i, p0s[r] + 1 + j, if j < n_acc { drafts[r][j] } else { new }, "verify");
+                }
+            }
             keeps.push(n_acc + 1);
             let n = n_acc + 1;
             let pb = self.slots[i].pbuf.f32p();
@@ -1149,13 +1251,26 @@ impl M1Engine {
         m
     }
 
-    /// 頁 pg の KV の置き場（本体の Attention の層の K・V → MTP の K・V。RAM の段の 1 頁と同じ並び）
-    fn page_spans(&self, pg: u32) -> Vec<(*mut u8, usize)> {
-        let mut v = self.slots[0].seq.kv_page_spans(pg);
-        if let Some(x) = self.mtp.as_ref() {
-            v.extend_from_slice(&x.head.kv_page_spans(pg));
-        }
-        v
+    /// 列 i の頭 l 語の頁（pages[..⌈l/64⌉]）の KV の置き場（RAM の段の 1 頁と同じ並び）:
+    /// 本体の Attention の層の K・V・索引 → 生の k の輪の 1 塊（輪のとき。最後の半端な頁だけ本物・ほかは捨て場）→ MTP の K・V
+    fn page_spans_l(&self, i: usize, pages: &[u32], l: usize) -> Vec<Vec<(*mut u8, usize)>> {
+        let np = l.div_ceil(super::hostcache::PAGE);
+        let seq = &self.slots[i].seq;
+        pages[..np]
+            .iter()
+            .enumerate()
+            .map(|(k, &pg)| {
+                let mut v = seq.kv_page_spans(pg);
+                if let Some(t) = seq.kr_tail_span(l) {
+                    let tail = l % super::hostcache::PAGE != 0 && k == np - 1;
+                    v.push(if tail { t } else { (self.kr_trash.ptr.cast::<u8>(), t.1) });
+                }
+                if let Some(x) = self.mtp.as_ref().filter(|x| !x.head.windowed()) {
+                    v.extend_from_slice(&x.head.kv_page_spans(pg));
+                }
+                v
+            })
+            .collect()
     }
 
     /// RAM の段の控えを取る位置（区切りの所。every 語ごとの物はプレフィルの塊の切れ目で取る＝余分に切らない）
@@ -1188,10 +1303,10 @@ impl M1Engine {
             }
         }
         let pages = self.slots[i].seq.pages_vec();
-        let np = l.div_ceil(super::hostcache::PAGE);
-        let gpu: Vec<Vec<(*mut u8, usize)>> = pages[..np].iter().map(|&pg| self.page_spans(pg)).collect();
+        let gpu = self.page_spans_l(i, &pages, l);
         let st = self.slots[i].seq.state_spans();
-        let h = (self.hrest.ptr.cast::<u8>(), self.m.cfg.d * 4);
+        let d = self.m.hidden_width();
+        let h = if self.mtp_tail > 0 { (self.hstage.ptr.cast::<u8>(), self.hstage.len) } else { (self.hrest.ptr.cast::<u8>(), d * 4) };
         // ⛔ reset の 0 埋め（NULL の流れ）が写しの後に走ると、戻した GDN の状態が 0 になる。写しは別の流れなので先に待つ
         self.m.sync_for_copy();
         let host = self.host.as_mut().unwrap();
@@ -1199,6 +1314,7 @@ impl M1Engine {
         let toks = host.toks(idx).to_vec();
         let s = &mut self.slots[i];
         s.seq.set_pos(n);
+        s.seq.set_ple_prev_from(&toks[..n.min(toks.len())]);
         s.fed = toks;
         s.in_prompt = true;
         s.last_host = n;
@@ -1206,11 +1322,22 @@ impl M1Engine {
         if s.snap_at.is_some_and(|a| a <= n) {
             s.snap_at = Some(usize::MAX);
         }
+        // MTP の窓の尻尾つきなら、h は置き場の頭・下限 lo はその後ろ
+        let mut lo = n;
+        if self.mtp_tail > 0 {
+            crate::cuda::check(unsafe { crate::cuda::ffi::cudaMemcpy(self.hrest.ptr, self.hstage.ptr, d * 4, 3) }, "h の戻し");
+            let mut b = [0u8; 8];
+            crate::cuda::check(unsafe { crate::cuda::ffi::cudaMemcpy(b.as_mut_ptr().cast(), self.hstage.ptr.cast::<u8>().add(d * 4).cast(), 8, 2) }, "尻尾の下限");
+            lo = u64::from_le_bytes(b) as usize;
+        }
         let hp = self.hrest.f32p();
         if let Some(x) = self.mtp.as_mut() {
             x.head.free(i as u32);
             x.head.set_pages(i as u32, &pages)?;
             x.head.set_prefix(i as u32, n, hp)?;
+            if lo < n {
+                x.head.load_window(i as u32, n, lo, unsafe { self.hstage.ptr.cast::<u8>().add(d * 4 + 16) })?;
+            }
         }
         Ok(n)
     }
@@ -1230,10 +1357,22 @@ impl M1Engine {
         if pages.len() < np {
             return;
         }
-        let gpu: Vec<Vec<(*mut u8, usize)>> = pages[..np].iter().map(|&pg| self.page_spans(pg)).collect();
+        let gpu = self.page_spans_l(i, &pages, l);
         let st = self.slots[i].seq.state_spans();
-        let d = self.m.cfg.d;
-        let hrow = (unsafe { self.hpre.f32p().add(row * d) }.cast::<u8>(), d * 4);
+        let d = self.m.hidden_width();
+        let mut hrow = (unsafe { self.hpre.f32p().add(row * d) }.cast::<u8>(), d * 4);
+        if self.mtp_tail > 0 {
+            // [h | lo | MTP の窓の尻尾]（MTP はこの塊まで追いついている）
+            let lo = self.mtp.as_ref().map_or(l, |x| x.head.save_window(i as u32, l, crate::mtp::default_tail(), unsafe { self.hstage.ptr.cast::<u8>().add(d * 4 + 16) }));
+            // 16 バイトを全部書く（下限 lo の u64 ＋ 0 埋め。RAM の段は置き場を丸ごと写すので、決まらない値を残さない）
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&(lo as u64).to_le_bytes());
+            unsafe {
+                crate::cuda::check(crate::cuda::ffi::cudaMemcpy(self.hstage.ptr, hrow.0.cast(), d * 4, 3), "h の控え");
+                crate::cuda::check(crate::cuda::ffi::cudaMemcpy(self.hstage.ptr.cast::<u8>().add(d * 4).cast(), b.as_ptr().cast(), 16, 1), "尻尾の下限");
+            }
+            hrow = (self.hstage.ptr.cast::<u8>(), self.hstage.len);
+        }
         let s = &self.slots[i];
         let (public, pinned, name) = match &s.pin {
             Some(n) => (true, true, Some(n.clone())),

@@ -12,6 +12,7 @@
 | 項目 | 既定 | 理由 |
 |---|---|---|
 | Thinking | あり（reasoning_effort は medium をエンジン側で明示） | テンプレートの既定は xhigh（考えが最も長い）。受け付ける値は xhigh・medium・low だけ、それ以外は 400 |
+| reasoning_effort の組（テンプレートで決まる） | Qwen3.x: xhigh・medium・low（既定 medium）／Qwen4（テンプレートに「Supported efforts are xhigh, high, low and off」）: xhigh・high・low・off（既定 high。medium は high として受ける。考えない依頼では書かない）／Inkling: none〜max と数 0〜0.99 | 組の外の値は 400 |
 | preserve_thinking | ふつうの会話はなし、道具（tools）がある依頼はあり | 8 回の会話で前の考えを残すと最後の依頼は 2.7 万トークン（78% が考え）、外すと 5,800。道具の手番で外すと次で読み直しが要る。依頼で明示されたらそれに従う |
 | 文脈の長さ | 1 依頼 256K まで（モデルの素の上限） | |
 | 出力の上限 | 既定 32K、最大 128K | Thinking で長くなる |

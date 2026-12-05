@@ -25,6 +25,8 @@ pub(crate) struct SpecBufs {
     pub(crate) slots_out_val: i32,
     /// i32 [1]: commit で進める語の数
     n_valid: DevBuf,
+    /// Qwen4 の PLE の確かめの控え: 畳み込みに入れた xn [tmax][G·d]（確定で受け取った分から状態を作り直す）
+    pub(crate) ple_hist: DevBuf,
 }
 
 impl SpecBufs {
@@ -43,6 +45,7 @@ impl SpecBufs {
             slots_out: DevBuf::new(4),
             slots_out_val: -1,
             n_valid: DevBuf::new(4),
+            ple_hist: DevBuf::new(cfg.q4.map_or(16, |q| tmax * q.g * cfg.d * 4)),
         }
     }
     /// GDN の層 gi の控え（qkv・α・β・conv の後）
@@ -130,6 +133,21 @@ impl Model {
                 gi += 1;
             }
         }
+        // Qwen4 の PLE: 元の畳み込みの状態に、受け取った n_keep 語の xn を足して最後の 9 語に
+        if let (Some(q), false) = (self.cfg.q4, seq.ple_at().is_null()) {
+            let qs = self.sc.q4.as_ref().unwrap();
+            let c = q.g * self.cfg.d;
+            check(
+                unsafe {
+                    qwen4::infer_q4_ple_commit(sb.ple_hist.f32p().add(row0 * c), seq.ple_at(), 0, qs.iota.ptr.cast(), sb.n_valid.ptr.cast(), c as i32,
+                                               q.ple_state() as i32, 1, t as i32, S)
+                },
+                "ple commit",
+            );
+            let keep: Vec<u32> = seq.ple_pend.iter().take(n_keep).copied().collect();
+            seq.ple_prev = qwen4::ple_advance(seq.ple_prev, &keep);
+            seq.ple_pend.clear();
+        }
         seq.pos = seq.pos - t + n_keep;
     }
 
@@ -137,6 +155,12 @@ impl Model {
     pub(crate) fn out_norm_rows(&self, n: usize, y: *mut f32) {
         assert!(n >= 1 && n <= self.sc.tc);
         let d = self.cfg.d;
+        if let Some(q) = self.cfg.q4 {
+            // Qwen4 の MTP が読むのは、最後の混ぜの前の残差 4 本（R の行 0..n）
+            let r = self.sc.q4.as_ref().unwrap().r.ptr;
+            check(unsafe { kffi::cudaMemcpyAsync(y.cast(), r, n * q.g * d * 4, 3, self.st) }, "R の行（MTP へ）");
+            return;
+        }
         check(
             unsafe {
                 kffi::infer_m_rmsnorm(self.sc.h.f32p(), d as i64, self.out_norm.f32p(), d as i32, n as i32, self.cfg.eps, y, d as i64,
@@ -181,7 +205,7 @@ impl<'a> ModelTarget<'a> {
         m.enable_spec(tmax);
         let seq = m.new_seq_spec(max_ctx);
         let hrows = m.opt.chunk.max(tmax).min(m.sc.tc);
-        let hbuf = DevBuf::new(hrows * m.cfg.d * 4);
+        let hbuf = DevBuf::new(hrows * m.hidden_width() * 4);
         ModelTarget { m, seq, hbuf, hrows, tmax, pending: None, verify_ms: 0.0, commit_ms: 0.0, n_verify: 0, graph: false, acc_hist: vec![] }
     }
     /// 列の頭に戻す（次の文の前）
@@ -219,7 +243,7 @@ impl<'a> Target for ModelTarget<'a> {
             self.pending = Some((st.pos0, t));
             self.verify_ms += t0.elapsed().as_secs_f64() * 1e3;
             self.n_verify += 1;
-            let d = self.m.cfg.d;
+            let d = self.m.hidden_width();
             let rows = am.into_iter().map(|a| RowOut { argmax: a, dist: None }).collect();
             let h: Vec<DevRow> = (0..t).map(|i| DevRow(unsafe { self.hbuf.f32p().add(i * d) as *const f32 })).collect();
             return Ok(StepOut { rows: vec![rows], h: vec![h] });
@@ -231,7 +255,7 @@ impl<'a> Target for ModelTarget<'a> {
             self.m.forward(&mut self.seq, st.tokens, None);
         }
         self.m.out_norm_rows(t, self.hbuf.f32p());
-        let d = self.m.cfg.d;
+        let d = self.m.hidden_width();
         let mut rows: Vec<RowOut> = (0..t).map(|_| RowOut { argmax: 0, dist: None }).collect();
         let mut r = st.out_from;
         while r < t {

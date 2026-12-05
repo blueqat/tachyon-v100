@@ -203,6 +203,19 @@ fn step1(m: &mut Model, seq: &mut model::Seq, prev: u32, old: bool) -> u32 {
     }
 }
 
+/// デコードの置き場とグラフをプレフィルの前に取る（Model::warm_decode）。GPU が足りなければ、長いプレフィルを始める前にここで止める
+fn warm_or_exit(m: &mut Model, seq: &mut model::Seq) -> usize {
+    let (f, _) = model::mem_info();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.warm_decode(seq))) {
+        Ok(b) => b,
+        Err(_) => {
+            eprintln!("デコードの置き場（とグラフ）が GPU に取れない（空き {:.0} MiB）。プレフィルの前に止めた: --ctx を小さく・--kv8・--chunk を小さく",
+                      f as f64 / 1048576.0);
+            std::process::exit(3);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- generate
 
 fn generate(a: &Args) {
@@ -211,13 +224,16 @@ fn generate(a: &Args) {
     let k_top = a.n("top", 20);
     let teacher = a.s("teacher").map(|s| if s == "1" { "decode".to_string() } else { s.to_string() });
     let ctx = a.n("ctx", 16384);
+    // QSA の点数の置き場はこの文脈まで（--ctx を書かずに長い入力を渡したときも。作業場を作る前に）
+    model::qwen4::set_qsa_maxctx(ctx);
     let old_dec = a.flag("old-decode");
     let (_g, mut m) = open_model(a, None);
     let tok = tokenizer_for(a);
     let eos: Vec<u32> = if a.flag("ignore-eos") { vec![] } else { tok.as_ref().map(|t| t.eos.clone()).unwrap_or_else(|| vec![248046, 248044]) };
     let mut seq = m.new_seq(ctx);
+    let wb = if old_dec { 0 } else { warm_or_exit(&mut m, &mut seq) };
     let (f, _) = model::mem_info();
-    eprintln!("列の状態 {:.2} GiB（文脈 {} 語）、GPU の空き {:.2} GiB", gib(seq.bytes()), seq.max_ctx, gib(f));
+    eprintln!("列の状態 {:.2} GiB（文脈 {} 語）、デコードの置き場 {:.0} MiB、GPU の空き {:.2} GiB", gib(seq.bytes()), seq.max_ctx, wb as f64 / 1048576.0, gib(f));
     let mut out = vec![];
     for (ci, c) in select(cases, a.s("only")) {
         seq.reset();
@@ -362,7 +378,8 @@ fn layers(a: &Args) {
     tachyon_v100::cuda::sync();
     eprintln!("{t} 語（{} 語ずつ {} 塊）・{} 層を {:.2}s（写しを含む）", m.opt.chunk, (t + m.opt.chunk - 1) / m.opt.chunk, m.n_loaded(),
               t0.elapsed().as_secs_f64());
-    let d = m.cfg.d;
+    // 層ごとの残差の幅（Qwen4 は残差 4 本 = G·d）
+    let d = m.cfg.q4.map_or(m.cfg.d, |q| q.g * m.cfg.d);
     // 層ごとの残差を残す位置
     let dump_pos: Vec<usize> = match a.s("dump").unwrap_or("all") {
         "all" => (0..t).collect(),
@@ -411,11 +428,11 @@ fn layers(a: &Args) {
         ("layer0", vec![1], npz::Data::I64(&layer0)),
     ];
     if m.layer0 == 0 {
-        list.push(("emb", vec![t, d], npz::Data::F32(&dump.emb)));
+        list.push(("emb", vec![t, m.cfg.d], npz::Data::F32(&dump.emb)));
     }
     if !logit_pos.is_empty() {
         list.push(("logit_pos", vec![logit_pos.len()], npz::Data::I64(&logit_pos)));
-        list.push(("result_norm", vec![logit_pos.len(), d], npz::Data::F32(&rn)));
+        list.push(("result_norm", vec![logit_pos.len(), m.cfg.d], npz::Data::F32(&rn)));
         list.push(("logits", vec![logit_pos.len(), m.cfg.vocab], npz::Data::F32(&lg)));
     }
     for (n, s, v) in &arrays {
@@ -436,14 +453,17 @@ fn bench(a: &Args) {
         None => (0..4096u32).map(|i| 1000 + (i * 7919) % 150000).collect(),
     };
     let ctx = a.n("ctx", lens.iter().max().unwrap() + n_dec + 64);
+    // QSA の点数の置き場はこの文脈まで（--ctx を書かずに長い入力を渡したときも。作業場を作る前に）
+    model::qwen4::set_qsa_maxctx(ctx);
     let old_dec = a.flag("old-decode");
     let (_g, mut m) = open_model(a, None);
     if let Some(bs) = a.s("batch") {
         return bench_batch(a, &mut m, &base, bs, n_dec, rep);
     }
     let mut seq = m.new_seq(ctx);
+    let wb = if old_dec { 0 } else { warm_or_exit(&mut m, &mut seq) };
     let (f, _) = model::mem_info();
-    eprintln!("列の状態 {:.2} GiB（文脈 {} 語）、GPU の空き {:.2} GiB", gib(seq.bytes()), seq.max_ctx, gib(f));
+    eprintln!("列の状態 {:.2} GiB（文脈 {} 語）、デコードの置き場 {:.0} MiB、GPU の空き {:.2} GiB", gib(seq.bytes()), seq.max_ctx, wb as f64 / 1048576.0, gib(f));
     let mut rows = vec![];
     for &l in &lens {
         let toks: Vec<u32> = base.iter().cycle().take(l).copied().collect();
@@ -574,6 +594,11 @@ fn serve_main(rest: Vec<String>) -> i32 {
         if let Some((s0, e0, n0)) = tachyon_v100::model::set_repeat_layers(a.s("repeat-layers"))? {
             eprintln!("層の繰り返し: 層 {s0}..{e0} を合わせて {n0} 回（mHC なし・KV と GDN の状態は実行ごと）");
         }
+        long_ctx_args(&|k| a.s(k).map(String::from), a.n("ctx", 65536)?)?;
+        // Qwen4 の n-gram の表の置き場（HF の safetensors のフォルダか、tools/qwen4_ple_pack.py で詰め直した *.gguf）
+        if let Some(d) = a.s("ple-dir") {
+            std::env::set_var("TACHYON_PLE_DIR", d);
+        }
         let d = Opt::default();
         let opt = Opt { gemv_max: a.n("gemv-max", d.gemv_max)?, chunk: a.n("chunk", 2048)?, gdn_seq: a.flag("gdn-seq"), check_finite: a.flag("check-finite"), deq_gemm: a.flag("deq-gemm") };
         let cfg = tachyon_v100::server::m1::M1Config {
@@ -612,6 +637,8 @@ fn serve_main(rest: Vec<String>) -> i32 {
                     breaker_secs: a.n("host-breaker-secs", 600).unwrap_or(600) as u64,
                 })
             },
+            // q4-offload: MTP の Attention の窓（--mtp-window 32768・0 で窓にしない）
+            mtp_window: a.n("mtp-window", tachyon_v100::mtp::default_window())?,
         };
         Ok(tachyon_v100::server::m1::loader(cfg))
     });
@@ -626,6 +653,7 @@ fn bench_batch(a: &Args, m: &mut Model, base: &[u32], bs: &str, n_dec: usize, re
     let mut rows = vec![];
     for &b in &bs {
         let mut seqs = m.new_seqs(b, ctx);
+        warm_or_exit(m, &mut seqs[0]);
         let (f, _) = model::mem_info();
         let mut best = f64::MAX;
         let mut last: Vec<u32> = vec![];
@@ -695,6 +723,8 @@ fn spec_main(a: &Args) {
     let k = a.n("k", 2);
     let max_p = cases.iter().map(|c| c.prompt.len()).max().unwrap_or(0);
     let ctx = a.n("ctx", (max_p + n_gen + 64).max(1024));
+    // QSA の点数の置き場はこの文脈まで（--ctx を書かずに長い入力を渡したときも。作業場を作る前に）
+    model::qwen4::set_qsa_maxctx(ctx);
     let (g, mut m) = open_model(a, None);
     let tok = tokenizer_for(a);
     let eos: Vec<u32> = if a.flag("ignore-eos") { vec![] } else { tok.as_ref().map(|t| t.eos.clone()).unwrap_or_else(|| vec![248046, 248044]) };
@@ -709,7 +739,8 @@ fn spec_main(a: &Args) {
     let share = if a.s("mtp-gguf").is_some() && a.flag("mtp-own-head") { Default::default() } else { m.mtp_shared(&g) };
     // --mtp-log <file>: 下書きの上位 2 つを記録して JSON 行で書く（分析用）
     let mtp_log = a.s("mtp-log");
-    let mut head = MtpHead::load(mg, MtpOpts { slots: 1, max_ctx: ctx, topk: if mtp_log.is_some() { 2 } else { 1 }, kv_pages: 0 }, share)
+    let mopts = MtpOpts { slots: 1, max_ctx: ctx, topk: if mtp_log.is_some() { 2 } else { 1 }, kv_pages: 0, window: a.n("mtp-window", tachyon_v100::mtp::default_window()) };
+    let mut head = if m.cfg.q4.is_some() { MtpHead::load_q4(mg, mopts, share) } else { MtpHead::load(mg, mopts, share) }
         .unwrap_or_else(|e| panic!("MTP: {e}"));
     if mtp_log.is_some() {
         head.log = Some(vec![]);
@@ -725,8 +756,9 @@ fn spec_main(a: &Args) {
     let chunk = m.opt.chunk;
     let mut tg = model::ModelTarget::new(&mut m, ctx, k + 1);
     tg.graph = a.flag("graph");
+    let wb = warm_or_exit(tg.m, &mut tg.seq);
     let (f, _) = model::mem_info();
-    eprintln!("MTP を載せた（k = {k}・文脈 {ctx}）、GPU の空き {:.2} GiB", gib(f));
+    eprintln!("MTP を載せた（k = {k}・文脈 {ctx}）、デコードの置き場 {:.0} MiB、GPU の空き {:.2} GiB", wb as f64 / 1048576.0, gib(f));
     let stop = |t: u32| eos.contains(&t);
     let mut out = vec![];
     let (mut all_dec, mut all_n, mut all_steps, mut all_acc, mut all_drafted) = (0f64, 0usize, 0usize, 0usize, 0usize);
@@ -819,6 +851,8 @@ fn vcheck(a: &Args) {
     let tmax = *ts.iter().max().unwrap();
     let max_p = cases.iter().map(|c| c.prompt.len() + c.gen.as_ref().map_or(0, |g| g.len())).max().unwrap_or(0);
     let ctx = a.n("ctx", max_p + 64);
+    // QSA の点数の置き場はこの文脈まで（--ctx を書かずに長い入力を渡したときも。作業場を作る前に）
+    model::qwen4::set_qsa_maxctx(ctx);
     let (_g, mut m) = open_model(a, None);
     m.enable_spec(tmax);
     let mut seq = m.new_seq_spec(ctx);
@@ -930,6 +964,22 @@ fn vcheck(a: &Args) {
     eprintln!("計: 行 {n_rows}・外れ {n_bad}");
 }
 
+/// q4-offload: 長い文脈の引数（重みを読む前に）。
+///   --ikr-ring N（QSA の索引の生の k の輪の語数。0 で輪にしない＝前と同じ。既定は塊の語数＋4 を 64 に切り上げ。環境 TACHYON_IKR_RING）
+///   --qsa-maxctx N（QSA の点数の置き場が扱う文脈の上限。既定は max(262,144, --ctx)。環境 TACHYON_QSA_MAXCTX）
+fn long_ctx_args(get: &dyn Fn(&str) -> Option<String>, ctx: usize) -> Result<(), String> {
+    if let Some(v) = get("ikr-ring") {
+        let n: usize = v.parse().map_err(|_| "--ikr-ring は語数（0 で輪にしない）".to_string())?;
+        model::set_ikr_ring(Some(n));
+    }
+    let q = match get("qsa-maxctx") {
+        Some(v) => v.parse().map_err(|_| "--qsa-maxctx は語数".to_string())?,
+        None => ctx,
+    };
+    model::qwen4::set_qsa_maxctx(q);
+    Ok(())
+}
+
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("serve") {
@@ -938,6 +988,10 @@ fn main() {
         tachyon_v100::server::util::hard_exit(serve_main(raw[1..].to_vec()));
     }
     let a = Args::parse();
+    // Qwen4 の n-gram の表の置き場（HF の safetensors のフォルダか、tools/qwen4_ple_pack.py で詰め直した *.gguf）
+    if let Some(d) = a.s("ple-dir") {
+        std::env::set_var("TACHYON_PLE_DIR", d);
+    }
     // RoPE の伸ばし方（--rope-scaling yarn --rope-factor F --rope-orig N）。重みを読む前に決める
     let rs = tachyon_v100::attn::set_rope_scaling_from(&|k| a.s(k).map(String::from)).unwrap_or_else(|e| panic!("{e}"));
     if let Some(r) = rs {
@@ -949,6 +1003,7 @@ fn main() {
     if let Some((s0, e0, n0)) = tachyon_v100::model::set_repeat_layers(a.s("repeat-layers")).unwrap_or_else(|e| panic!("{e}")) {
         eprintln!("層の繰り返し: 層 {s0}..{e0} を合わせて {n0} 回（mHC なし・KV と GDN の状態は実行ごと）");
     }
+    long_ctx_args(&|k| a.s(k).map(String::from), a.n("ctx", 0)).unwrap_or_else(|e| panic!("{e}"));
     match a.cmd.as_str() {
         "generate" => generate(&a),
         "layers" => layers(&a),

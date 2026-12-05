@@ -73,7 +73,16 @@ const O_KVL: usize = 4 * BMAX + 1;
 const O_GS: usize = 5 * BMAX + 1;
 /// 確かめ（何列か）: GDN の新しい状態の置き場の番号（仮の置き場）[B]
 const O_GSO: usize = 6 * BMAX + 1;
-const O_BT: usize = 7 * BMAX + 4; // 16 バイトに揃える
+/// Qwen4 の PLE: 列の置き場の番号（slot）[B]
+const O_SL: usize = 7 * BMAX + 4;
+/// Qwen4 の確かめ: 行 → 列 [行]・列の頭の位置 [列]・列の語数 [列]（QSA の索引の塊の仕上げ）
+const O_SQ: usize = 8 * BMAX + 4;
+const O_P0: usize = 9 * BMAX + 4;
+const O_NT: usize = 10 * BMAX + 4;
+/// q4-offload: QSA の索引の生の k の輪の行 [行]・列の輪の頭の行 [列]（輪でなければ使わない）
+const O_KRS: usize = 11 * BMAX + 4;
+const O_RB: usize = 12 * BMAX + 4;
+const O_BT: usize = 13 * BMAX + 4; // 16 バイトに揃える
 
 struct Graph {
     g: *mut c_void,
@@ -119,6 +128,8 @@ pub(crate) struct Dec {
     cpend: bool,
     chin: *mut i32,
     cdin: DevBuf,
+    /// Qwen4 の PLE の引いた行（固定した RAM。グラフの中で GPU へ写す）[BMAX][ple_dim]
+    ple_pin: *mut f32,
 }
 
 impl Drop for Dec {
@@ -135,6 +146,9 @@ impl Drop for Dec {
             dffi::cudaFreeHost(self.hin.cast());
             dffi::cudaFreeHost(self.hout.cast());
             dffi::cudaFreeHost(self.chin.cast());
+            if !self.ple_pin.is_null() {
+                dffi::cudaFreeHost(self.ple_pin.cast());
+            }
             dffi::cudaEventDestroy(self.cev);
             dffi::cudaEventDestroy(self.vev);
             dffi::cudaStreamDestroy(self.cs);
@@ -170,8 +184,8 @@ impl Dec {
             vev,
             cev,
             cpend: false,
-            chin: host_alloc(2 * BMAX * 4).cast(),
-            cdin: DevBuf::new(2 * BMAX * 4),
+            chin: host_alloc(3 * BMAX * 4).cast(),
+            cdin: DevBuf::new(3 * BMAX * 4),
             s,
             pool_id: pool.id,
             n_pages: pool.n_pages,
@@ -185,6 +199,10 @@ impl Dec {
             graphs: HashMap::new(),
             use_graph,
             stats: DecodeStats::default(),
+            ple_pin: match cfg.q4 {
+                Some(q) if q.ple_dim > 0 => host_alloc(BMAX * q.ple_dim * 4).cast(),
+                _ => null_mut(),
+            },
         }
     }
     fn i32p(&self, off: usize) -> *mut i32 {
@@ -239,6 +257,20 @@ struct StepIo {
     state_stride: usize,
     conv_stride: usize,
     kv_stride: usize,
+    /// Qwen4 の PLE: 列の置き場の番号 [B]・状態の頭・1 列の長さ（f32 の数）
+    sl: *const i32,
+    ple_st: *mut f32,
+    ple_len: usize,
+    /// Qwen4 の QSA の索引の置き場の頭と層ごとの幅（バイト）
+    ikr: *mut u8,
+    ikc: *mut u8,
+    ikr_stride: usize,
+    ikc_stride: usize,
+    /// 生の k の輪（r4 = 0 なら頁ごと）: 行の輪の行 [行]・列の輪の頭の行 [列]・塊の数・1 塊の行の数
+    krs: *const i32,
+    rb: *const i32,
+    r4: usize,
+    na4: usize,
 }
 
 impl Model {
@@ -281,6 +313,8 @@ impl Model {
             // RoPE の位置（画像のある列はずれる。文字だけなら p）
             h[O_POS + i] = if s.media.is_empty() { p as i32 } else { s.rope_pos(p) };
             h[O_KVS + i] = s.kv_row(p);
+            h[O_KRS + i] = s.ikr_row(p);
+            h[O_RB + i] = s.ikr_base();
             h[O_KVL + i] = (p + 1) as i32;
             h[O_GS + i] = (s.slot * n_gdn) as i32;
             for (j, &pg) in s.pages.iter().enumerate() {
@@ -290,8 +324,20 @@ impl Model {
         for i in 0..=b {
             h[O_QS + i] = i as i32;
         }
+        for (i, s) in seqs.iter().enumerate() {
+            h[O_SL + i] = s.slot as i32;
+        }
         let n_copy = O_BT + b * np;
         check(unsafe { dffi::cudaMemcpyAsync(dec.din.ptr, dec.hin.cast(), n_copy * 4, 1, dec.s) }, "入力の写し");
+        // Qwen4 の PLE: 列ごとに n-gram の行を引いて固定した RAM へ（グラフの中の写しが読む）
+        if let (Some(q), Some(tb)) = (self.cfg.q4, self.q4m.as_ref().and_then(|m| m.table.as_ref())) {
+            let mut buf = std::mem::take(&mut self.ple_host);
+            for (i, s) in seqs.iter_mut().enumerate() {
+                s.ple_prev = tb.rows(s.ple_prev, &tokens[i..i + 1], &mut buf);
+                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), dec.ple_pin.add(i * q.ple_dim), q.ple_dim) };
+            }
+            self.ple_host = buf;
+        }
         let io = StepIo {
             s: dec.s,
             b,
@@ -318,7 +364,19 @@ impl Model {
             state_stride: pool.state_len * 4,
             conv_stride: pool.conv_len * 4,
             kv_stride: pool.total_pages * pool.page_bytes,
+            sl: dec.i32p(O_SL),
+            ple_st: unsafe { pool.state.ptr.cast::<f32>().add(pool.n_gdn_real * pool.state_len) },
+            ple_len: pool.n_gdn * pool.state_len,
+            ikr: pool.ikr.ptr.cast(),
+            ikc: pool.ikc.ptr.cast(),
+            ikr_stride: if pool.ikr_r4 > 0 { 4 * pool.ikr_rowb } else { pool.total_pages * pool.ikr_page },
+            ikc_stride: pool.total_pages * pool.ikc_page,
+            krs: dec.i32p(O_KRS),
+            rb: dec.i32p(O_RB),
+            r4: pool.ikr_r4,
+            na4: pool.ikr_na4,
         };
+        let dec = self.dec.as_mut().unwrap();
         if dec.use_graph {
             let key = (b, bucket, hout as usize);
             if !dec.graphs.contains_key(&key) {
@@ -368,8 +426,34 @@ impl Model {
         self.dec.as_ref().map(|d| d.stats).unwrap_or_default()
     }
 
+    /// q4-offload: デコードの置き場（Dec）・1 語の歩のグラフ・デコードだけのカーネルの読み込みを、長いプレフィルの前に済ませる。
+    /// 前は最初のデコードで取っていたので、GPU がぎりぎりの長さではプレフィル（長いと数分）の後に足りずに落ちた。ここで足りなければ
+    /// プレフィルの前に落ちる（CUDA の誤りの文つき）。列は頭（pos 0・状態 0・頁は置き場に返す）に戻す。KV の位置 0 は次のプレフィルが上書きする。
+    /// 答えは変わらない（デコードの置き場は毎歩すべて書き直す・グラフは同じ形）。返り値は使った GPU の量（バイト）。
+    /// デコードできない形（層の一部だけ・出力なし）や、もう同じ置き場の Dec があれば何もしない（0）
+    pub fn warm_decode(&mut self, seq: &mut Seq) -> usize {
+        if !(self.layer0 == 0 && self.layers.len() == self.cfg.n_layer && self.output.is_some()) {
+            return 0;
+        }
+        if self.dec.as_ref().is_some_and(|d| d.pool_id == seq.pool.id) {
+            return 0;
+        }
+        assert_eq!(seq.pos, 0, "warm_decode は頭の列で（プレフィルの前）");
+        crate::cuda::sync();
+        let (f0, _) = mem_info();
+        self.decode(&mut [seq], &[0]);
+        crate::cuda::sync();
+        let (f1, _) = mem_info();
+        seq.reset();
+        seq.free_pages();
+        f0.saturating_sub(f1)
+    }
+
     /// 1 歩のカーネルを io.s に積む（グラフに取るときもそのまま流すときも同じ）
     fn enqueue_step(&self, io: &StepIo, hout: *mut f32) {
+        if self.cfg.q4.is_some() {
+            return self.enqueue_step_q4(io, hout);
+        }
         let cfg = self.cfg;
         let sc = self.sdec();
         let (d, ff, b, s) = (cfg.d, cfg.d_ff, io.b, io.s);
@@ -561,6 +645,251 @@ impl Model {
     }
 }
 
+impl Model {
+    /// Qwen4 の 1 歩（enqueue_step と同じ形。norm の代わりにゲートつき残差、層 1 の頭に PLE）
+    fn enqueue_step_q4(&self, io: &StepIo, hout: *mut f32) {
+        self.enqueue_q4(io, hout, None)
+    }
+
+    /// Qwen4 の確かめ（nb 列 × tq 語）: GDN は 1 語ずつの道で新しい状態は仮の置き場へ（gso）、PLE は状態を進めず xn を控えへ
+    fn enqueue_verify_q4(&self, io: &StepIo, nb: usize, tq: usize, gso: *const i32, hout: *mut f32) {
+        self.enqueue_q4(io, hout, Some((nb, tq, gso)))
+    }
+
+    /// Qwen4 の 1 歩（vf が None ならデコード: io.b 列 × 1 語、Some((nb, tq, gso)) なら確かめ: nb 列 × tq 語 = io.b 行）
+    fn enqueue_q4(&self, io: &StepIo, hout: *mut f32, vf: Option<(usize, usize, *const i32)>) {
+        let cfg = self.cfg;
+        let q = cfg.q4.unwrap();
+        let sc = self.sdec();
+        let qs = sc.q4.as_ref().unwrap();
+        let (d, b, s) = (cfg.d, io.b, io.s);
+        check(unsafe { kffi::infer_m_embed(self.embd_qt as i32, self.embd.ptr, d as i32, io.ids, b as i32, sc.h.f32p(), s) }, "embed");
+        check(unsafe { qwen4::infer_q4_repeat(sc.h.f32p(), d as i64, q.g as i32, d as i32, b as i32, qs.r.f32p(), s) }, "q4 repeat");
+        let sh = cfg.attn;
+        check(unsafe { dffi::infer_m_rope_tab(io.pos, b as i32, sh.n_rot as i32, sh.sections.as_ptr(), sh.theta, sh.yarn.as_arr().as_ptr(), io.tab, s) }, "rope tab");
+        let add = |m: &Mat, xp: &DevBuf| {
+            check(
+                unsafe {
+                    ffi::infer_g3_gemv_ws(m.qt, m.buf.ptr, m.k as i32, m.n as i32, xp.ptr, sc.h.f32p(), b as i32, 0, 1, io.g3ws, io.g3ws_len, s)
+                },
+                "g3 gemv add",
+            );
+        };
+        // ゲートつき残差は融かした道（hc_dec）: 前のブロックの後半は次の前半と一緒に。pending = sc.h に足しかけのブロックの出口がある
+        let mut pending = false;
+        let dec = self.dec.as_ref().unwrap();
+        let (mut gi, mut ai) = (0usize, 0usize);
+        for l in &self.layers {
+            let q4l = l.q4.as_ref().unwrap();
+            if let Some(pw) = &q4l.ple {
+                if pending {
+                    self.hc_post(sc, b, s);
+                    pending = false;
+                }
+                check(unsafe { dffi::cudaMemcpyAsync(qs.pe.ptr, dec.ple_pin.cast(), b * q.ple_dim * 4, 1, s) }, "PLE の行の写し");
+                let pool_st: *mut f32 = io.ple_st;
+                match vf {
+                    None => self.ple_apply_ex(pw, sc, b, false, pool_st, io.sl, io.ple_len, s),
+                    Some((nb, tq, _)) => {
+                        let hist = self.spec.as_ref().unwrap().ple_hist.f32p();
+                        let m = qwen4::PleMode::Verify { slots: io.sl, nb, tq, hist };
+                        self.ple_apply_mode(pw, sc, b, false, pool_st, io.ple_len, m, s)
+                    }
+                }
+            }
+            self.hc_dec(&q4l.hc_attn, sc, b, pending, s);
+            match &l.mix {
+                Mix::Gdn(w) => {
+                    let g = cfg.gdn;
+                    let (cc, ao, hv) = (g.conv_ch(), g.out_dim(), g.hv);
+                    let mats = [&w.qkv, &w.gate, &w.alpha, &w.beta];
+                    let ts: Vec<i32> = mats.iter().map(|m| m.qt).collect();
+                    let ws: Vec<*const c_void> = mats.iter().map(|m| m.buf.ptr as *const c_void).collect();
+                    let ns: Vec<i32> = mats.iter().map(|m| m.n as i32).collect();
+                    match vf {
+                        None => {
+                            let ys = [sc.c.f32p(), sc.z.f32p(), sc.alpha.f32p(), sc.beta.f32p()];
+                            let conv_st: *mut f32 = unsafe { io.conv.add(gi * io.conv_stride).cast() };
+                            check(
+                                unsafe {
+                                    dffi::infer_g3_gemv_multi_conv(4, ts.as_ptr(), ws.as_ptr(), ns.as_ptr(), ys.as_ptr(), d as i32, sc.xp_d.ptr, b as i32,
+                                                                   w.conv.f32p(), conv_st, io.gs, s)
+                                },
+                                "g3 gemv multi conv",
+                            );
+                            let st: *mut f32 = unsafe { io.state.add(gi * io.state_stride).cast() };
+                            check(
+                                unsafe {
+                                    dffi::infer_m_gdn_step(sc.c.f32p(), cc as i64, sc.z.f32p(), ao as i64, sc.alpha.f32p(), sc.beta.f32p(), hv as i64,
+                                                           w.a.f32p(), w.dt.f32p(), w.norm.f32p(), st, io.gs, null_mut(), 0, sc.xp_o.ptr, b as i32,
+                                                           g.hk as i32, g.hv as i32, g.eps, s)
+                                },
+                                "gdn step",
+                            );
+                        }
+                        Some((nb, tq, gso)) => {
+                            // 確かめ: qkv・α・β・conv の後を層ごとの控えに、新しい状態は仮の置き場へ（enqueue_verify と同じ）
+                            let sb = self.spec.as_ref().unwrap();
+                            let (y_qkv, y_a, y_b, y_c) = sb.hist(gi);
+                            let ys = [y_qkv, sc.z.f32p(), y_a, y_b];
+                            check(
+                                unsafe {
+                                    ffi::infer_g3_gemv_multi(4, ts.as_ptr(), ws.as_ptr(), ns.as_ptr(), ys.as_ptr(), d as i32, sc.xp_d.ptr, b as i32, 0, 0, s)
+                                },
+                                "g3 gemv multi",
+                            );
+                            let layer = gdn::Layer { a: w.a.f32p(), dt: w.dt.f32p(), norm: w.norm.f32p(), conv: w.conv.f32p() };
+                            let mut gio = gdn::Io::empty();
+                            gio.qkv = y_qkv;
+                            gio.qkv_ld = cc;
+                            gio.c = y_c;
+                            gio.z = sc.z.f32p();
+                            gio.z_ld = ao;
+                            gio.alpha = y_a;
+                            gio.beta = y_b;
+                            gio.ab_ld = hv;
+                            gio.y = sc.y.f32p();
+                            gio.y_ld = ao;
+                            gio.state = unsafe { io.state.add(gi * io.state_stride).cast() };
+                            gio.conv_state = unsafe { io.conv.add(gi * io.conv_stride).cast() };
+                            gio.slots = io.gs;
+                            gio.slots_out = gso;
+                            gdn::conv(&g, &layer, &gio, nb, tq, s);
+                            gdn::decode(&g, &layer, &gio, nb, tq, s);
+                            check(unsafe { ffi::infer_g3_xprep(sc.y.f32p(), ao as i32, b as i32, sc.xp_o.ptr, s) }, "g3 xprep");
+                        }
+                    }
+                    add(&w.out, &sc.xp_o);
+                    gi += 1;
+                }
+                Mix::Attn(w) => {
+                    let (qw, kv, ao) = (cfg.q_full(), cfg.kv_dim(), cfg.attn_out());
+                    let iw = q4l.idx.as_ref().expect("QSA の索引");
+                    let mats = [&w.q, &w.k, &w.v, &iw.qk];
+                    let ts: Vec<i32> = mats.iter().map(|m| m.qt).collect();
+                    let ws: Vec<*const c_void> = mats.iter().map(|m| m.buf.ptr as *const c_void).collect();
+                    let ns: Vec<i32> = mats.iter().map(|m| m.n as i32).collect();
+                    let ys = [sc.qf.f32p(), sc.kk.f32p(), sc.vv.f32p(), qs.iqk.f32p()];
+                    check(
+                        unsafe {
+                            ffi::infer_g3_gemv_multi(4, ts.as_ptr(), ws.as_ptr(), ns.as_ptr(), ys.as_ptr(), d as i32, sc.xp_d.ptr, b as i32, 0, 0, s)
+                        },
+                        "g3 gemv multi",
+                    );
+                    let kc: *mut c_void = unsafe { io.kc.add(ai * io.kv_stride).cast() };
+                    let vc: *mut c_void = unsafe { io.vc.add(ai * io.kv_stride).cast() };
+                    let (ks, vs): (*mut f32, *mut f32) = if io.ks.is_null() {
+                        (null_mut(), null_mut())
+                    } else {
+                        unsafe { (io.ks.add(ai * io.ks_stride).cast(), io.vs.add(ai * io.ks_stride).cast()) }
+                    };
+                    if ks.is_null() {
+                        check(
+                            unsafe {
+                                dffi::infer_m_qk_rope(sc.qf.f32p(), sc.kk.f32p(), sc.vv.f32p(), qw as i64, kv as i64, kv as i64, w.q_norm.f32p(),
+                                                      w.k_norm.f32p(), io.tab, io.kvs, sc.q16.ptr, kc, vc, b as i32, sh.h as i32, sh.hkv as i32,
+                                                      sh.n_rot as i32, sh.eps, s)
+                            },
+                            "qk rope",
+                        );
+                    } else {
+                        let mut r = attn::RopeParams::new(&sh);
+                        r.q = sc.qf.f32p();
+                        r.k = sc.kk.f32p();
+                        r.v = sc.vv.f32p();
+                        r.q_norm = w.q_norm.f32p();
+                        r.k_norm = w.k_norm.f32p();
+                        r.pos = io.pos;
+                        r.slot = io.kvs;
+                        r.q_out = sc.q16.ptr;
+                        r.kc = kc;
+                        r.vc = vc;
+                        r.ks = ks;
+                        r.vs = vs;
+                        r.kv8 = 1;
+                        r.n = b as i32;
+                        attn::rope(&r, s).unwrap_or_else(|e| panic!("decode の rope（int8）: {e}"));
+                    }
+                    let mut p = AttnParams::new(&sh);
+                    p.q = sc.q16.ptr;
+                    p.gate = unsafe { sc.qf.f32p().add(attn::D) };
+                    p.kc = kc;
+                    p.vc = vc;
+                    p.ks = ks;
+                    p.vs = vs;
+                    p.kv8 = !ks.is_null() as i32;
+                    p.block_table = io.bt;
+                    p.bt_ld = io.bt_ld as i32;
+                    p.q_start = io.qs;
+                    p.kv_len = io.kvl;
+                    let (nseq, maxq) = vf.map_or((b, 1), |(nb, tq, _)| (nb, tq));
+                    p.n_seq = nseq as i32;
+                    p.n_tok = b as i32;
+                    p.max_q_len = maxq as i32;
+                    p.max_kv = io.max_kv as i32;
+                    p.out = sc.y.ptr;
+                    p.out_f16 = 0;
+                    let (seq_of, p0, nt, nsq, gnew): (*const i32, *const i32, *const i32, usize, usize) = match vf {
+                        None => (qs.iota.ptr.cast(), io.pos, qs.ones.ptr.cast(), b, 1),
+                        Some((nb, tq, _)) => (dec.i32p(O_SQ), dec.i32p(O_P0), dec.i32p(O_NT), nb, tq / 4 + 2),
+                    };
+                    let qa = qwen4::QsaArgs {
+                        t: b,
+                        pos: io.pos,
+                        slot: if io.r4 > 0 { io.krs } else { io.kvs },
+                        bt: io.bt,
+                        bt_ld: io.bt_ld,
+                        seq_of,
+                        p0,
+                        nt,
+                        n_seq: nsq,
+                        gnew,
+                        kr: unsafe { io.ikr.add(ai * io.ikr_stride).cast() },
+                        kc: unsafe { io.ikc.add(ai * io.ikc_stride).cast() },
+                        max_kv: io.max_kv,
+                        rb: if io.r4 > 0 { io.rb } else { null() },
+                        r4: io.r4,
+                        na4: io.na4,
+                    };
+                    self.qsa_index(iw, sc, &qa, s);
+                    if self.qsa_needed(io.max_kv) {
+                        self.qsa_attn(sc, &qa, &p, qwen4::QSA_NSPLIT, s);
+                    } else {
+                        let wsb = attn::ws_bytes(&p);
+                        assert!(wsb <= sc.attn_ws.len, "Attention の作業場が足りない（{wsb}）");
+                        p.ws = sc.attn_ws.f32p();
+                        p.ws_bytes = sc.attn_ws.len as i64;
+                        attn::attn(&p, s).unwrap_or_else(|e| panic!("decode の Attention: {e}"));
+                    }
+                    check(unsafe { ffi::infer_g3_xprep(sc.y.f32p(), ao as i32, b as i32, sc.xp_o.ptr, s) }, "g3 xprep");
+                    add(&w.o, &sc.xp_o);
+                    ai += 1;
+                }
+            }
+            self.hc_dec(&q4l.hc_ffn, sc, b, true, s);
+            self.moe_ffn(l, sc, b, false, s);
+            pending = true;
+        }
+        // 出口: 最後の混ぜ → lm_head → argmax
+        let out = self.output.as_ref().unwrap();
+        self.hc_dec(&self.q4m.as_ref().unwrap().hc_out, sc, b, pending, s);
+        if !hout.is_null() {
+            // MTP が読む本体の隠れ = 混ぜる前の残差 4 本（hc_dec が最後のブロックを R に足した後）
+            check(unsafe { dffi::cudaMemcpyAsync(hout.cast(), qs.r.ptr, b * q.g * d * 4, 3, s) }, "R の行（MTP へ）");
+        }
+        check(
+            unsafe { ffi::infer_g3_gemv(out.qt, out.buf.ptr, d as i32, out.n as i32, sc.xp_d.ptr, sc.logits.f32p(), b as i32, 0, 0, s) },
+            "output gemv",
+        );
+        check(
+            unsafe {
+                dffi::infer_m_argmax2(sc.logits.f32p(), out.n as i32, out.n as i64, b as i32, io.amws, sc.am.ptr.cast(), sc.amv.f32p(), s)
+            },
+            "argmax",
+        );
+    }
+}
+
 // ---------------------------------------------------------------- 下書きの確かめ（M2・MTP）
 
 /// 確かめのグラフの鍵の印（デコードの B ≤ 32 と重ならない）
@@ -618,7 +947,9 @@ impl Model {
                 h[O_IDS + b * t + i] = toks[b][i] as i32;
                 h[O_POS + b * t + i] = if sq.media.is_empty() { p as i32 } else { sq.rope_pos(p) };
                 h[O_KVS + b * t + i] = sq.kv_row(p);
+                h[O_KRS + b * t + i] = sq.ikr_row(p);
             }
+            h[O_RB + b] = sq.ikr_base();
             h[O_QS + b] = (b * t) as i32;
             h[O_KVL + b] = (sq.pos + t) as i32;
             h[O_GS + b] = (sq.slot * n_gdn) as i32;
@@ -628,8 +959,27 @@ impl Model {
             }
         }
         h[O_QS + nb] = rows as i32;
+        for (b, sq) in seqs.iter().enumerate() {
+            h[O_SL + b] = sq.slot as i32;
+            h[O_P0 + b] = sq.pos as i32;
+            h[O_NT + b] = t as i32;
+            for i in 0..t {
+                h[O_SQ + b * t + i] = b as i32;
+            }
+        }
         let n_copy = O_BT + nb * np;
         check(unsafe { dffi::cudaMemcpyAsync(dec.din.ptr, dec.hin.cast(), n_copy * 4, 1, dec.s) }, "入力の写し");
+        // Qwen4 の PLE: 列ごとに t 語の n-gram の行を（前の 2 語は確定で受け取った分だけ進める）
+        if let (Some(q), Some(tb)) = (self.cfg.q4, self.q4m.as_ref().and_then(|m| m.table.as_ref())) {
+            let mut buf = std::mem::take(&mut self.ple_host);
+            for (b, sq) in seqs.iter_mut().enumerate() {
+                tb.rows(sq.ple_prev, &toks[b], &mut buf);
+                sq.ple_pend = toks[b].clone();
+                unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), dec.ple_pin.add(b * t * q.ple_dim), t * q.ple_dim) };
+            }
+            self.ple_host = buf;
+        }
+        let dec = self.dec.as_mut().unwrap();
         let io = StepIo {
             s: dec.s,
             b: rows,
@@ -656,6 +1006,17 @@ impl Model {
             state_stride: pool.state_len * 4,
             conv_stride: pool.conv_len * 4,
             kv_stride: pool.total_pages * pool.page_bytes,
+            sl: dec.i32p(O_SL),
+            ple_st: unsafe { pool.state.ptr.cast::<f32>().add(pool.n_gdn_real * pool.state_len) },
+            ple_len: pool.n_gdn * pool.state_len,
+            ikr: pool.ikr.ptr.cast(),
+            ikc: pool.ikc.ptr.cast(),
+            ikr_stride: if pool.ikr_r4 > 0 { 4 * pool.ikr_rowb } else { pool.total_pages * pool.ikr_page },
+            ikc_stride: pool.total_pages * pool.ikc_page,
+            krs: dec.i32p(O_KRS),
+            rb: dec.i32p(O_RB),
+            r4: pool.ikr_r4,
+            na4: pool.ikr_na4,
         };
         let gso: *const i32 = dec.i32p(O_GSO);
         let use_graph = dec.use_graph;
@@ -706,6 +1067,9 @@ impl Model {
 
     /// 確かめの 1 歩のカーネルを io.s に積む（1 列・T 語。GDN は 1 語ずつの道で、新しい状態は仮の置き場へ）
     fn enqueue_verify(&self, io: &StepIo, nb: usize, tq: usize, gso: *const i32, hout: *mut f32) {
+        if self.cfg.q4.is_some() {
+            return self.enqueue_verify_q4(io, nb, tq, gso, hout);
+        }
         let cfg = self.cfg;
         let sc = self.sdec();
         let sb = self.spec.as_ref().unwrap();
@@ -920,18 +1284,21 @@ impl Model {
             check(unsafe { dffi::cudaEventSynchronize(dec.cev) }, "確定の待ち");
             dec.cpend = false;
         }
-        let h = unsafe { std::slice::from_raw_parts_mut(dec.chin, 2 * BMAX) };
+        let h = unsafe { std::slice::from_raw_parts_mut(dec.chin, 3 * BMAX) };
         for (b, sq) in seqs.iter().enumerate() {
             h[b] = (sq.slot * n_gdn) as i32;
             h[BMAX + b] = keeps[b] as i32;
+            h[2 * BMAX + b] = sq.slot as i32;
         }
         // 確かめ（デコードの流れ）の後に、確定の流れで
         check(unsafe { dffi::cudaEventRecord(dec.vev, dec.s) }, "確かめの終わりの印");
         check(unsafe { dffi::cudaStreamWaitEvent(dec.cs, dec.vev, 0) }, "確かめを待つ");
-        check(unsafe { dffi::cudaMemcpyAsync(dec.cdin.ptr, dec.chin.cast(), 2 * BMAX * 4, 1, dec.cs) }, "確定の入力の写し");
+        check(unsafe { dffi::cudaMemcpyAsync(dec.cdin.ptr, dec.chin.cast(), 3 * BMAX * 4, 1, dec.cs) }, "確定の入力の写し");
         let (s, gs, nv) = (dec.cs, dec.cdin.ptr as *const i32, unsafe { (dec.cdin.ptr as *const i32).add(BMAX) });
         let (st0, cv0) = (pool.state.ptr as *mut u8, pool.conv.ptr as *mut u8);
         let (sstride, cstride) = (pool.state_len * 4, pool.conv_len * 4);
+        let sl = unsafe { (dec.cdin.ptr as *const i32).add(2 * BMAX) };
+        let (ple_len, ple_st, ple_stride) = (pool.ple_len, unsafe { pool.state.ptr.cast::<f32>().add(pool.n_gdn_real * pool.state_len) }, pool.n_gdn * pool.state_len);
         let key = (COMMIT_KEY + nb * 64 + t, 0, 0);
         let enqueue = |m: &Model| {
             let sb = m.spec.as_ref().unwrap();
@@ -961,6 +1328,17 @@ impl Model {
                     gi += 1;
                 }
             }
+            // Qwen4 の PLE: 元の畳み込みの状態＋受け取った語の xn → 最後の 9 語
+            if let (Some(q), true) = (m.cfg.q4, ple_len > 0) {
+                let c = q.g * m.cfg.d;
+                check(
+                    unsafe {
+                        qwen4::infer_q4_ple_commit(sb.ple_hist.f32p(), ple_st, ple_stride as i64, sl, nv, c as i32, q.ple_state() as i32, nb as i32, t as i32,
+                                                   s)
+                    },
+                    "ple commit",
+                );
+            }
         };
         if dec.use_graph {
             if !dec.graphs.contains_key(&key) {
@@ -982,6 +1360,11 @@ impl Model {
         dec.cpend = true;
         for (sq, &k) in seqs.iter_mut().zip(keeps) {
             sq.pos = sq.pos - t + k;
+            if !sq.ple_pend.is_empty() {
+                let keep: Vec<u32> = sq.ple_pend.iter().take(k).copied().collect();
+                sq.ple_prev = qwen4::ple_advance(sq.ple_prev, &keep);
+                sq.ple_pend.clear();
+            }
         }
     }
 }

@@ -190,7 +190,9 @@ impl Tokenizer {
             };
             bytes.push(b.into_boxed_slice());
             if let Some(a) = added.get(&id) {
-                special[id as usize] = a.special;
+                // 考え・道具の印は答えを分けるのに要るので飛ばさない（Qwen4 の tokenizer.json は special: true にしている。Qwen3.x は false）
+                const MARKS: [&str; 6] = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"];
+                special[id as usize] = a.special && !MARKS.contains(&a.content.as_str());
             }
         }
         let ink = match hf.token_to_id("<|message_model|>") {

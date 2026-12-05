@@ -6,7 +6,19 @@ A from-scratch LLM inference engine in Rust with hand-written CUDA kernels for N
 
 ## Status
 
-Research preview. Current release: **Tachyon V100 Loop** (adds looped-transformer models, see [Loop models](#loop-models-tachyon-v100-loop)).
+Research preview. Current release: **Tachyon V100 Qwen4** (adds Qwen4-35B-A3B, see [Qwen4-35B-A3B](#qwen4-35b-a3b)).
+Previous release: Tachyon V100 Loop (looped-transformer models, see [Loop models](#loop-models-tachyon-v100-loop)).
+
+### Changes in Tachyon V100 Qwen4
+
+- Qwen4-35B-A3B (`qwen4moe`): hyper-connections (4 residual streams with gated residuals), Qwen Sparse Attention (an indexer selects 512 blocks of 4 tokens;
+  masked tensor-core attention for prefill up to 16K tokens, a gather kernel for longer contexts and decoding), the n-gram embedding table read on the host
+  (`--ple-dir`, optional `TACHYON_PLE_READ=pread`), MTP head. Weights converted by blueqat: [blueqat/Qwen4-35B-A3B-Tachyon-V100](https://huggingface.co/blueqat/Qwen4-35B-A3B-Tachyon-V100)
+- Conversion and reference tools: `tools/qwen4_convert.py`, `tools/qwen4_ple_pack.py`, `tools/qwen4_imatrix.py`, `tools/qwen4_calib_text.py`, `tools/ref_qwen4.py`
+- Long context for Qwen4: the raw indexer keys are kept in a small per-sequence ring and the MTP KV cache in a window (`--ikr-ring`, `--mtp-window`, `TACHYON_MTP_TAIL`);
+  `--qsa-maxctx` sizes the indexer scratch for the longest context (default `--ctx`)
+- Decode buffers and the one-token decode graph are allocated before prefill (CLI `generate`/`bench`/`spec` and server start; Qwen and SenseNova-Loop models), so running out of GPU memory stops before a long prefill, not after it
+- The accepted `reasoning_effort` values follow the chat template (Qwen4: `xhigh`, `high`, `low`, `off`; `medium` is taken as `high`)
 
 ### Changes in Tachyon V100 Loop
 
@@ -25,14 +37,48 @@ V100 is dropped by vLLM >= 0.20, and FlashAttention 2/3 do not support it. V100 
 ## Supported models
 
 Per-model pages with download commands, benchmarks and license notes: [docs/models/qwen3.8-27b.md](docs/models/qwen3.8-27b.md), [docs/models/qwen3.6-35b-a3b.md](docs/models/qwen3.6-35b-a3b.md),
+[docs/models/qwen4-35b-a3b.md](docs/models/qwen4-35b-a3b.md),
 [docs/models/sensenova-loop-9b.md](docs/models/sensenova-loop-9b.md), [docs/models/inkling-2-mini.md](docs/models/inkling-2-mini.md) (loop models, see below).
 
 | Model | GGUF files | Notes |
 |---|---|---|
 | Qwen3.8-27B | `unsloth/Qwen3.8-27B-GGUF` UD-Q4_K_XL (17.5 GB) + MTP Q4_0 + mmproj-F16 | Dense, Gated DeltaNet linear attention 3:1 with full attention, 64 layers, MTP head |
 | Qwen3.6-35B-A3B | `ggml-org/Qwen3.6-35B-A3B-GGUF` Q4_K_M + `mtp-Qwen3.6-35B-A3B-Q8_0` + mmproj (F16; Q8_0 mmproj converted with `tools/mmproj_to_f16.py`) | MoE 256 experts top-8 + shared expert, same GDN/attention blocks, MTP head |
+| Qwen4-35B-A3B | `blueqat/Qwen4-35B-A3B-Tachyon-V100` Q4_K_M (imatrix) + MTP Q8_0 + n-gram table Q8_0 (Tachyon's own layout, converted by blueqat) | MoE 256 experts top-8 + shared expert, GDN + Qwen Sparse Attention, hyper-connections (4 residual streams), n-gram embedding table in host RAM, MTP head. No vision yet |
 
-Reads unmodified GGUF from the llama.cpp ecosystem.
+Reads unmodified GGUF from the llama.cpp ecosystem. Qwen4 is the exception: its GGUF files use Tachyon's own layout (llama.cpp cannot load them).
+
+## Qwen4-35B-A3B
+
+Qwen4-35B-A3B runs on one V100 32 GB. Its 20B-parameter n-gram embedding table (20.27 GiB as Q8_0) stays in host RAM and is read through the page cache;
+16 rows are looked up per token. Details, all options and the conversion tools: [docs/models/qwen4-35b-a3b.md](docs/models/qwen4-35b-a3b.md).
+
+```sh
+huggingface-cli download blueqat/Qwen4-35B-A3B-Tachyon-V100 --local-dir weights/qwen4
+huggingface-cli download Qwen/Qwen4-35B-A3B config.json generation_config.json tokenizer-compat/tokenizer.json \
+  tokenizer-compat/tokenizer_config.json tokenizer-compat/chat_template.jinja tokenizer-compat/vocab.json tokenizer-compat/merges.txt \
+  --local-dir weights/qwen4/upstream
+mkdir -p weights/qwen4/hf
+cp weights/qwen4/upstream/config.json weights/qwen4/upstream/generation_config.json weights/qwen4/upstream/tokenizer-compat/* weights/qwen4/hf/
+CUDA_VISIBLE_DEVICES=0 TACHYON_PLE_READ=pread target/release/tachyon serve --gguf weights/qwen4/Qwen4-35B-A3B-Q4_K_M-imatrix-ja.gguf --hf weights/qwen4/hf \
+  --ple-dir weights/qwen4/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --mtp-gguf weights/qwen4/Qwen4-35B-A3B-MTP-Q8_0.gguf --draft-vocab weights/qwen4/draft_vocab_q38.txt --mtp-k 3 --draft-min-p 0.3 \
+  --keys keys.json --host 127.0.0.1 --port 8080 --ctx 98304 --max-seqs 4 --max-running 4 --thinking-default on
+```
+
+Verified numbers (one V100 32 GB, temperature 0; details and conditions on the model page):
+
+| | Qwen4-35B-A3B (published files) |
+|---|---|
+| Top-1 agreement / mean KL vs the upstream weights in transformers (fp16, 607 teacher-forced positions) | 95.2% / 0.039 |
+| Decode, 1 user, no MTP: Japanese prose / Japanese chat / code | 114.5 / 114.6 / 114.7 tok/s |
+| Decode with MTP (k=3, `--draft-min-p 0.3`) | 140.7 / 124.1 / 171.5 tok/s |
+| TTFT, 1K / 8K-token prompt | 0.31 s / 2.12 s |
+| Needle test at 32K, 128K, 256K tokens (3 depths each) | 3/3 at each length |
+| GPU memory (device total, server settings of the model page) | 26.7 GB, 28.2 GB with MTP |
+
+On the same engine and GPU, Qwen4 is still slower than Qwen3.6-35B-A3B (measured the same day with the same script: 120 / 120 / 121 tok/s without MTP, 170 / 150 / 266 tok/s with MTP k=6, TTFT 0.24 s / 1.56 s).
+With MTP the gap is larger because Qwen4's MTP head accepts the second and later drafted tokens much less often.
 
 ## Loop models (Tachyon V100 Loop)
 
@@ -42,7 +88,7 @@ Architecture notes: [docs/LOOP.md](docs/LOOP.md).
 
 | Model | Weights (download from upstream; not redistributed here) | Loop | Page |
 |---|---|---|---|
-| SenseNova-Loop-9B | [sensenova/SenseNova-Loop-9B-GGUF](https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF) Q4_K_M or Q8_0 (MTP head inside) + mmproj-F16; tokenizer from [sensenova/SenseNova-Loop-9B-AWQ](https://huggingface.co/sensenova/SenseNova-Loop-9B-AWQ) | layers 4..27 x2 = 56 executions, two-stream mHC (Sinkhorn mixing per token) | [docs/models/sensenova-loop-9b.md](docs/models/sensenova-loop-9b.md) |
+| SenseNova-Loop-9B | [sensenova/SenseNova-Loop-9B-GGUF](https://huggingface.co/sensenova/SenseNova-Loop-9B-GGUF) Q4_K_M or Q8_0 (MTP head inside) + mmproj-F16, revision `b489b15c` (the 2026-11-30 re-export is not supported yet; see the model page); tokenizer from [sensenova/SenseNova-Loop-9B-AWQ](https://huggingface.co/sensenova/SenseNova-Loop-9B-AWQ) | layers 4..27 x2 = 56 executions, two-stream mHC (Sinkhorn mixing per token) | [docs/models/sensenova-loop-9b.md](docs/models/sensenova-loop-9b.md) |
 | Inkling-2-Mini | [ggml-org/Inkling-2-Mini-GGUF](https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF) IQ4_NL (ggml-org conversion of the official weights, arch `inkling2_loop`); tokenizer from [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | MoE 128 experts top-8; layers 6..17 x3 = 48 executions, restart passes with depth-attention carry; no RoPE (learned position bias) | [docs/models/inkling-2-mini.md](docs/models/inkling-2-mini.md) |
 
 Inkling-2-Mini is also subject to the [Thinking Machines Model Acceptable Use Policy](https://thinkingmachines.ai/model-acceptable-use-policy/)
@@ -52,7 +98,7 @@ such as financial, legal, employment, healthcare, housing, insurance or social-s
 
 ```sh
 # SenseNova-Loop-9B (Apache-2.0)
-huggingface-cli download sensenova/SenseNova-Loop-9B-GGUF SenseNova-Loop-9B-Q4_K_M.gguf mmproj-SenseNova-Loop-9B-F16.gguf --local-dir weights/loop9b
+huggingface-cli download sensenova/SenseNova-Loop-9B-GGUF SenseNova-Loop-9B-Q4_K_M.gguf mmproj-SenseNova-Loop-9B-F16.gguf --revision b489b15c1e359e6ad429566ab02067bc4b1b12b5 --local-dir weights/loop9b
 huggingface-cli download sensenova/SenseNova-Loop-9B-AWQ tokenizer.json tokenizer_config.json chat_template.jinja --local-dir weights/loop9b/hf
 CUDA_VISIBLE_DEVICES=0 target/release/tachyon serve --gguf weights/loop9b/SenseNova-Loop-9B-Q4_K_M.gguf --hf weights/loop9b/hf \
   --mmproj weights/loop9b/mmproj-SenseNova-Loop-9B-F16.gguf --draft-vocab data/draft_vocab_q38.txt \
@@ -67,7 +113,7 @@ CUDA_VISIBLE_DEVICES=0 target/release/tachyon serve --gguf weights/inkling2mini/
 
 
 
-Verified numbers (one Tesla V100-SXM3-32GB, CUDA 12.5, temperature 0; preliminary internal measurements, details and conditions on the model pages):
+Verified numbers (one V100 32 GB, CUDA 12.5, temperature 0; preliminary internal measurements, details and conditions on the model pages):
 
 | | SenseNova-Loop-9B Q4_K_M | Inkling-2-Mini IQ4_NL |
 |---|---|---|
@@ -96,7 +142,7 @@ Not supported: `logprobs`, `n>1`, `/props`. Single GPU only (TP2 in progress).
 
 ## Benchmarks
 
-Single V100-SXM3-32GB, same GGUF weights, `llama-server` = llama.cpp unsloth build b12209, single user unless noted. **Numbers are preliminary**: internal measurements on shared GPUs, to be re-measured before release.
+Single V100 32 GB, same GGUF weights, `llama-server` = llama.cpp unsloth build b12209, single user unless noted. **Numbers are preliminary**: internal measurements on shared GPUs, to be re-measured before release.
 
 ### Qwen3.8-27B UD-Q4_K_XL
 
@@ -220,6 +266,7 @@ Apache-2.0, Copyright 2026 blueqat Inc. Third-party licenses are listed in `THIR
 
 - llama.cpp/ggml (quant formats and reference)
 - Qwen team
+- the transformers contributors (Qwen4 reference implementation) and vLLM (reference for chaining the Qwen4 MTP head)
 - unsloth and ggml-org GGUF conversions
 - Tencent DSpine (design reference)
 - SenseTime / OpenSenseNova (SenseNova-Loop-9B and its reference code)

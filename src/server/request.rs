@@ -1,7 +1,7 @@
 //! 依頼（JSON）を読んで確かめる。誤りは 400（param と code つき。文は英語＝OpenAI の口に合わせる）。
 //! 既定の値（docs/API.md 3・3.5）: reasoning_effort は medium を明示、preserve_thinking はふつうの会話は false・tools があれば true。
 use super::sampler::SamplingParams;
-use crate::template::{effort_ok, efforts, is_inkling, normalize_messages, ChatOptions, TemplateError};
+use crate::template::{canon_effort, effort_ok, efforts, is_inkling, normalize_messages, qwen4_efforts, ChatOptions, TemplateError};
 use serde_json::{Map, Value as Json};
 
 /// 依頼の大きさの上限（2026-11-10 の見直し: 描いて語に切る前に、バイトで早めに断る）
@@ -143,7 +143,14 @@ pub fn apply_opt_defaults(opts: &mut ChatOptions, has_tools: bool, default_effor
     if opts.enable_thinking.is_none() && !default_thinking {
         opts.enable_thinking = Some(false);
     }
-    if opts.reasoning_effort.is_none() {
+    if qwen4_efforts() {
+        // Qwen4 のテンプレートは「考えない（enable_thinking false）＋ effort が off 以外」を誤りにする: 考えないなら effort は書かない（テンプレートが off に）
+        if opts.enable_thinking == Some(false) {
+            opts.reasoning_effort = None;
+        } else if opts.reasoning_effort.is_none() {
+            opts.reasoning_effort = Some(default_effort.to_string());
+        }
+    } else if opts.reasoning_effort.is_none() {
         opts.reasoning_effort = Some(default_effort.to_string());
     }
     if opts.preserve_thinking.is_none() {
@@ -260,14 +267,16 @@ pub fn parse_kwargs(o: &Map<String, Json>, add_generation_prompt: bool) -> Resul
         }
         Some(_) => return Err(req_err("invalid_type", "reasoning_effort", if is_inkling() { "reasoning_effort must be a string or a number in [0, 0.99]" } else { "reasoning_effort must be a string" })),
     }
-    if let Some(e) = &opts.reasoning_effort {
-        if !effort_ok(e) {
+    if let Some(e) = opts.reasoning_effort.take() {
+        let e = canon_effort(&e);
+        if !effort_ok(&e) {
             return Err(req_err(
                 "invalid_value",
                 "chat_template_kwargs.reasoning_effort",
                 format!("reasoning_effort must be one of {} (got {e:?})", efforts().join(", ")),
             ));
         }
+        opts.reasoning_effort = Some(e);
     }
     Ok(opts)
 }

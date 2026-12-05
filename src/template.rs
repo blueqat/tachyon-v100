@@ -14,6 +14,8 @@ use std::path::Path;
 pub const EFFORTS: [&str; 3] = ["xhigh", "medium", "low"];
 /// Inkling-2 の chat_template の reasoning_effort（文字。数 0〜0.99 も受ける＝"num:<数>" で持つ）
 pub const INK_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+/// Qwen4 の chat_template が受け付ける reasoning_effort（既定は high。off は考えない）
+pub const EFFORTS_Q4: [&str; 4] = ["xhigh", "high", "low", "off"];
 
 /// テンプレートが Inkling の形（<|message_model|>）か。1 つのプロセスに 1 つのモデルなので全体で持つ
 pub static INKLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -21,9 +23,26 @@ pub fn is_inkling() -> bool {
     INKLING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// この口が受ける reasoning_effort の名前
+/// 口が受け付ける reasoning_effort の組（テンプレートで決まる。set_qwen4_efforts で Qwen4 の組に）
+static Q4_EFFORTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Qwen4 の組にする（起動時に 1 回。テンプレートが "xhigh, high, low and off" を受けるとき）
+pub fn set_qwen4_efforts() {
+    let _ = Q4_EFFORTS.set(true);
+}
+pub fn qwen4_efforts() -> bool {
+    Q4_EFFORTS.get().copied().unwrap_or(false)
+}
+
+/// この口が受ける reasoning_effort の名前（Inkling・Qwen4・それ以外（Qwen3.x）の組）
 pub fn efforts() -> &'static [&'static str] {
-    if is_inkling() { &INK_EFFORTS } else { &EFFORTS }
+    if is_inkling() {
+        &INK_EFFORTS
+    } else if qwen4_efforts() {
+        &EFFORTS_Q4
+    } else {
+        &EFFORTS
+    }
 }
 
 /// reasoning_effort が受けられるか（Inkling は "num:0.5" の形の数も）
@@ -34,6 +53,15 @@ pub fn effort_ok(e: &str) -> bool {
 /// Inkling で考えないか（"none"・数 0）
 pub fn ink_effort_is_none(e: &str) -> bool {
     e == "none" || e.strip_prefix("num:").and_then(|x| x.parse::<f64>().ok()) == Some(0.0)
+}
+
+/// 依頼の値を組の値に（Qwen4 の組では、前の組の medium を high として受ける＝今の呼ぶ側を変えずに差し替えるため）
+pub fn canon_effort(e: &str) -> String {
+    if qwen4_efforts() && !is_inkling() && e == "medium" { "high".into() } else { e.to_string() }
+}
+/// テンプレートのソースが Qwen4 の組か
+pub fn is_qwen4_template(src: &str) -> bool {
+    src.contains("Supported efforts are xhigh, high, low and off")
 }
 
 const NAME: &str = "chat";
@@ -109,7 +137,7 @@ impl ChatOptions {
 
     /// 考えるか（テンプレートの既定は考える）
     pub fn thinking(&self) -> bool {
-        self.enable_thinking != Some(false)
+        self.enable_thinking != Some(false) && !(qwen4_efforts() && self.reasoning_effort.as_deref() == Some("off"))
     }
 
     /// reasoning_effort の確かめ。テンプレートは考えるときしか見ないが、API では常に誤りにする

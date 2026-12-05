@@ -25,14 +25,22 @@ This product includes material from the following third-party projects
     (Apache License 2.0, Copyright The HuggingFace Team and contributors) and the llama.cpp pull request #32694
     (MIT License, The ggml authors). No code copied. tools/ink_ref.py runs the transformers implementation as a reference.
 
+* Qwen4 reference implementations
+  - src/model/qwen4.rs, kernels/qwen4.cu, kernels/qsa.cu: hyper-connections, the n-gram embedding and Qwen Sparse Attention written
+    against modeling_qwen4_moe.py of transformers (Apache License 2.0, Copyright The HuggingFace Team and contributors);
+    the Qwen4 MTP head in src/mtp.rs follows the qwen4_exp MTP of vLLM (Apache License 2.0, Copyright the vLLM contributors).
+    No code copied. tools/ref_qwen4.py and tools/qwen4_imatrix.py import the transformers modules at runtime.
+
 * YASAKANI (Apache License 2.0, Copyright 2026 the YASAKANI authors, https://github.com/yasakani-dev/yasakani)
   - The ideas behind TACHYON_HASH_RNG (sampling noise keyed by seed, position and token, shared by the MTP draft and the
     target) and TACHYON_HCAP_SHADOW follow YASAKANI docs/TECHNOLOGY.md section 5.3. The implementation (src/mtp.rs,
     kernels/mtp.cu, src/server/sampler.rs, src/server/m1.rs) is our own. No YASAKANI code or model files are included.
 
-Model weights are not included. Qwen3.8-27B and Qwen3.6-35B-A3B are released by the
-Qwen team under the Apache License 2.0; their GGUF conversions are published by
-unsloth and ggml-org on Hugging Face under the same license.
+Model weights are not included. Qwen3.8-27B, Qwen3.6-35B-A3B and Qwen4-35B-A3B are released by the
+Qwen team under the Apache License 2.0. The GGUF conversions of Qwen3.8-27B and Qwen3.6-35B-A3B are
+published by unsloth and ggml-org on Hugging Face under the same license. The GGUF files for
+Qwen4-35B-A3B (a Tachyon-specific layout made with tools/qwen4_convert.py and tools/qwen4_ple_pack.py)
+are published by blueqat at huggingface.co/blueqat/Qwen4-35B-A3B-Tachyon-V100 under the same license.
 SenseNova-Loop-9B is released by SenseTime / OpenSenseNova under the Apache License 2.0.
 Inkling-2-Mini is released by Thinking Machines Lab, Inc. under the Apache License 2.0 and is additionally subject to the
 Thinking Machines Lab Model Acceptable Use Policy (https://thinkingmachines.ai/model-acceptable-use-policy/); its GGUF

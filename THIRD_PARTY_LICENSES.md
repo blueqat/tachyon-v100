@@ -13,6 +13,7 @@ Tachyon-v100 itself is licensed under Apache-2.0 (see `LICENSE`). It contains or
 | Oniguruma regex library (bundled C sources inside the `onig_sys` crate, statically linked via `tokenizers` feature `onig`) | (crate) | github.com/kkos/oniguruma | BSD-2-Clause | ship its copyright notice with binaries |
 | SenseNova-Loop official code (reference only) | `src/model.rs` (`LoopCfg`), `kernels/mhc.cu`; `tools/loop_ref.py` runs it | github.com/OpenSenseNova/SenseNova-Loop (e19d541), OpenSenseNova/llama.cpp (24ea7bb, GGUF layout) | Apache-2.0 (SenseTime / OpenSenseNova); llama.cpp fork MIT | written independently against the same equations, checked numerically; no code copied |
 | Inkling-2-Mini reference implementations (reference only) | `src/inkling.rs`, `kernels/inkling.cu`; `tools/ink_ref.py` runs it | transformers PR #51050, llama.cpp PR #32694 | Apache-2.0 (transformers), MIT (llama.cpp) | written independently, checked numerically; no code copied |
+| Qwen4 reference implementations (reference only) | `src/model/qwen4.rs`, `kernels/qwen4.cu`, `kernels/qsa.cu`, `src/mtp.rs` (Qwen4 MTP); `tools/ref_qwen4.py` and `tools/qwen4_imatrix.py` import the transformers modules at runtime | transformers `models/qwen4_moe` (`modeling_qwen4_moe.py`), vLLM `qwen4_exp` MTP | Apache-2.0 (transformers, vLLM) | written independently against the same equations, checked numerically; no code copied |
 | YASAKANI (ideas only) | `src/mtp.rs`, `kernels/mtp.cu`, `src/server/sampler.rs` (TACHYON_HASH_RNG, TACHYON_HCAP_SHADOW) | github.com/yasakani-dev/yasakani docs/TECHNOLOGY.md 5.3 | Apache-2.0 | own implementation of the described idea; no code copied |
 | Tencent DSpine architecture (reference only) | `src/spec.rs` (draft interface), docs | github.com/Tencent/DSpine | Apache-2.0 | design reference; no code copied |
 
@@ -119,7 +120,7 @@ Every crate is permissively licensed (MIT / Apache-2.0 / BSD / Zlib / Unicode-3.
 | flate2 | 1.1.11 | `MIT OR Apache-2.0` |  |
 | fnv | 1.0.7 | `Apache-2.0 / MIT` |  |
 | foldhash | 0.2.0 | `Zlib` |  |
-| form_urlencoded | 1.2.2 | `MIT OR Apache-2.0` |  |
+| form_urlencoded | 1.2.3 | `MIT OR Apache-2.0` |  |
 | futures-channel | 0.3.34 | `MIT OR Apache-2.0` |  |
 | futures-core | 0.3.34 | `MIT OR Apache-2.0` |  |
 | futures-task | 0.3.34 | `MIT OR Apache-2.0` |  |
@@ -238,7 +239,7 @@ Every crate is permissively licensed (MIT / Apache-2.0 / BSD / Zlib / Unicode-3.
 | unicode-normalization-alignments | 0.1.12 | `MIT/Apache-2.0` |  |
 | unicode-segmentation | 1.13.3 | `MIT OR Apache-2.0` |  |
 | unicode_categories | 0.1.1 | `MIT OR Apache-2.0` |  |
-| url | 2.5.8 | `MIT OR Apache-2.0` | dev-only |
+| url | 2.5.9 | `MIT OR Apache-2.0` | dev-only |
 | utf8_iter | 1.1.0 | `Apache-2.0 OR MIT` | dev-only |
 | utf_types | 1.0.0 | `Apache-2.0 OR MIT` | dev-only |
 | version_check | 0.9.5 | `MIT/Apache-2.0` |  |
