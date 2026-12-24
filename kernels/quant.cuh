@@ -11,8 +11,9 @@
 
 // ggml の型番号
 enum QType : int {
-    Q_F32 = 0, Q_F16 = 1, Q_Q5_1 = 7, Q_Q8_0 = 8, Q_Q3_K = 11, Q_Q4_K = 12, Q_Q5_K = 13, Q_Q6_K = 14, Q_IQ3_XXS = 18,
-    Q_IQ4_NL = 20, Q_IQ3_S = 21, Q_IQ2_S = 22, Q_IQ4_XS = 23, Q_BF16 = 30, Q_Q2_0 = 42,
+    Q_F32 = 0, Q_F16 = 1, Q_Q5_1 = 7, Q_Q8_0 = 8, Q_Q3_K = 11, Q_Q4_K = 12, Q_Q5_K = 13, Q_Q6_K = 14, Q_IQ2_XXS = 16,
+    Q_IQ2_XS = 17, Q_IQ3_XXS = 18, Q_IQ1_S = 19,
+    Q_IQ4_NL = 20, Q_IQ3_S = 21, Q_IQ2_S = 22, Q_IQ4_XS = 23, Q_IQ1_M = 29, Q_BF16 = 30, Q_Q2_0 = 42,
 };
 
 // 1 行のバイト数（k 要素）
@@ -28,7 +29,11 @@ __host__ __device__ inline int64_t qtype_row_bytes(int t, int64_t k) {
         case Q_Q4_K: return k / 256 * 144;
         case Q_Q5_K: return k / 256 * 176;
         case Q_Q6_K: return k / 256 * 210;
+        case Q_IQ2_XXS: return k / 256 * 66;
+        case Q_IQ2_XS: return k / 256 * 74;
         case Q_IQ3_XXS: return k / 256 * 98;
+        case Q_IQ1_S: return k / 256 * 50;
+        case Q_IQ1_M: return k / 256 * 56;
         case Q_IQ3_S: return k / 256 * 110;
         case Q_IQ2_S: return k / 256 * 82;
         case Q_IQ4_XS: return k / 256 * 136;

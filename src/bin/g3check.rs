@@ -328,7 +328,7 @@ fn main() {
             drop(c);
             // 2 版（kernels/gemv.cu）。扱う型で B ≤ 8 のときだけ
             let qt = tv.qt();
-            let old = if qt != QType::Q3K && qt != QType::IQ3S && b <= 8 {
+            let old = if !matches!(qt, QType::Q3K | QType::IQ3S | QType::IQ2XXS | QType::IQ2XS | QType::IQ1S | QType::IQ1M) && b <= 8 {
                 let dw = DevBuf::from_bytes(tv.bytes);
                 let yo = DevBuf::new(b * w.n * 4);
                 let co = copies(&dw);

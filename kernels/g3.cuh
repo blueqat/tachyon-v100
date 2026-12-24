@@ -10,6 +10,13 @@
 //   IQ4_NL（4608 B）: Q[8][32×16]（表の番号）D[32×16]（f16 × 8）
 //   IQ4_XS（4352 B）: Q[8][32×16] S[32×8]（GGUF の頭 8 B: d・scales_h・scales_l[4] のまま）
 //   Q3_K・IQ3_S は詰め直すときに Q6_K の並びに直す（値は変わらない。大きさは 110 B → 210 B / 256 要素）
+//   1〜3 ビットの型（大きさは GGUF と同じ。格子の番号のまま置き、掛ける直前に表を引く）
+//   IQ2_XXS（2112 B）: Q[8][32×8]（格子の番号 4 個・符号 28 ビットと倍率 4 ビット）D[32×2]
+//   IQ3_XXS（3136 B）: Q[8][32×8]（番号 8 個）H[8][32×4]（符号と倍率）D[32×2]
+//   IQ2_XS （2368 B）: Q[8][32×8]（番号 9 ビットと符号 7 ビット × 4）SC[32×8]（4 ビット × 16）D[32×2]
+//   IQ2_S  （2624 B）: Q[8][32×8]（番号の下 8 ビット × 4・符号 32 ビット）H[8][32×1]（番号の上 2 ビット × 4）SC[32×8] D[32×2]
+//   IQ1_S  （1600 B）: Q[8][32×4]（番号の下 8 ビット × 4）H[8][32×2]（番号の上 3 ビット × 4・倍率 3 ビット・ずれの符号）D[32×2]
+//   IQ1_M  （1792 B）: Q[8][32×4] H[8][32×2]（8 要素ごとに番号の上 3 ビットとずれの符号）S[32×8]（倍率 3 ビット × 16 と d）
 // ■ 4 ビットの詰め方
 //   K 系: 1 語（8 要素 e0..e7）の nibble p に要素 {0,2,4,6,1,3,5,7}[p] を置く。lop3 で (w & 0x000F000F) | 0x64006400 とすると
 //     half2 で (e0,e1)、0x00F000F0 で 16×(e2,e3)、w>>8 で (e4,e5)・16×(e6,e7) が出る＝ mma の A の 4 要素が k の順に並ぶ。
@@ -34,14 +41,20 @@ __host__ __device__ inline int row_of_slot(int l) { return 8 * ((l >> 2) & 3) + 
 // 詰め直した後の型（Q3_K・IQ3_S は Q6_K に直す）。扱わない型は -1
 __host__ __device__ inline int packed_type(int t) {
     switch (t) {
-        case Q_Q4_K: case Q_Q5_K: case Q_Q6_K: case Q_Q8_0: case Q_IQ4_NL: case Q_IQ4_XS: return t;
+        case Q_Q4_K: case Q_Q5_K: case Q_Q6_K: case Q_Q8_0: case Q_IQ4_NL: case Q_IQ4_XS:
+        case Q_IQ2_XXS: case Q_IQ2_XS: case Q_IQ3_XXS: case Q_IQ2_S: case Q_IQ1_S: case Q_IQ1_M: return t;
         case Q_Q3_K: case Q_IQ3_S: return Q_Q6_K;
     }
     return -1;
 }
 __host__ __device__ constexpr int unit_bytes(int t) {
     return t == Q_Q4_K ? 4608 : t == Q_Q5_K ? 5632 : t == Q_Q6_K ? 6720 : t == Q_Q8_0 ? 8704 : t == Q_IQ4_NL ? 4608
-         : t == Q_IQ4_XS ? 4352 : -1;
+         : t == Q_IQ4_XS ? 4352 : t == Q_IQ2_XXS ? 2112 : t == Q_IQ2_XS ? 2368 : t == Q_IQ3_XXS ? 3136 : t == Q_IQ2_S ? 2624
+         : t == Q_IQ1_S ? 1600 : t == Q_IQ1_M ? 1792 : -1;
+}
+// 格子の型（1〜3 ビット）。倍率 d/8 が f16 の正規数より小さくなりうるので、f16 の重みに戻すときは f32 で掛ける
+__host__ __device__ constexpr bool is_grid(int t) {
+    return t == Q_IQ2_XXS || t == Q_IQ2_XS || t == Q_IQ3_XXS || t == Q_IQ2_S || t == Q_IQ1_S || t == Q_IQ1_M;
 }
 // 1 タイル（32 行 × k）のバイト数と、1 行列（n 行）のバイト数（t は詰め直した後の型）
 __host__ __device__ inline int64_t tile_bytes(int t, int k) { return int64_t(k / UK) * unit_bytes(t); }
@@ -68,11 +81,13 @@ __device__ __forceinline__ uint4 wl16(const void* p) { return __ldg(reinterpret_
 __device__ __forceinline__ uint2 wl8(const void* p) { return __ldg(reinterpret_cast<const uint2*>(p)); }
 __device__ __forceinline__ uint32_t wl4(const void* p) { return __ldg(reinterpret_cast<const unsigned int*>(p)); }
 __device__ __forceinline__ uint32_t wl2(const void* p) { return __ldg(reinterpret_cast<const unsigned short*>(p)); }
+__device__ __forceinline__ uint32_t wl1(const void* p) { return __ldg(reinterpret_cast<const unsigned char*>(p)); }
 #else
 __device__ __forceinline__ uint4 wl16(const void* p) { return __ldcg(reinterpret_cast<const uint4*>(p)); }
 __device__ __forceinline__ uint2 wl8(const void* p) { return __ldcg(reinterpret_cast<const uint2*>(p)); }
 __device__ __forceinline__ uint32_t wl4(const void* p) { return __ldcg(reinterpret_cast<const unsigned int*>(p)); }
 __device__ __forceinline__ uint32_t wl2(const void* p) { return __ldcg(reinterpret_cast<const unsigned short*>(p)); }
+__device__ __forceinline__ uint32_t wl1(const void* p) { return __ldcg(reinterpret_cast<const unsigned char*>(p)); }
 #endif
 
 // (a & MASK) | c を 1 命令で（c をレジスタに置かないと nvcc が 2 命令に分ける）
@@ -274,6 +289,167 @@ template <> struct W<Q_IQ4_XS> {
     __device__ static void scale(const S& s, int c, float* sc, float& o) {
         const int ls = int((s.v.y >> (4 * c)) & 0xf) | int(((s.v.x >> (16 + 2 * c)) & 3) << 4);
         sc[0] = hbits2f(s.v.x) * float(ls - 32);
+        o = 0.f;
+    }
+};
+
+// ---------------------------------------------------------------- 格子の型（1〜3 ビット。式は ggml の dequantize_row_iq* と同じ）
+// 8 要素の符号ビット s の要素 2i・2i+1 を half2 の符号の位置に
+__device__ __forceinline__ uint32_t sgn2(uint32_t s, int i) {
+    const uint32_t t = s >> (2 * i);
+    return ((t << 15) & 0x8000u) | ((t << 30) & 0x80000000u);
+}
+// 7 ビットの符号 → 8 ビット（8 つめは、負の数が偶数になるように）
+__device__ __forceinline__ uint32_t sgn7(uint32_t x) { x &= 127; return x | ((__popc(x) & 1) << 7); }
+
+// 格子の 8 要素（uint8・62 以下）× 奇数の倍率 m（31 以下）× 符号 → A の 4 レジスタ。積は 1922 以下の整数なので f16 で正確
+struct GridMul {
+    __half2 m, c;
+    __device__ __forceinline__ explicit GridMul(float mm) : m(__float2half2_rn(mm)), c(__float2half2_rn(-1024.f * mm)) {}
+    __device__ __forceinline__ uint32_t one(uint32_t w, uint32_t sel, uint32_t sg) const {
+        const uint32_t t = __byte_perm(w, 0x64646464u, sel);  // 1024 + 値
+        const __half2 r = __hfma2(*reinterpret_cast<const __half2*>(&t), m, c);
+        return *reinterpret_cast<const uint32_t*>(&r) ^ sg;
+    }
+    __device__ __forceinline__ void put(uint32_t lo, uint32_t hi, uint32_t s, uint32_t* a) const {
+        a[0] = one(lo, 0x4140, sgn2(s, 0));
+        a[1] = one(lo, 0x4342, sgn2(s, 1));
+        a[2] = one(hi, 0x4140, sgn2(s, 2));
+        a[3] = one(hi, 0x4342, sgn2(s, 3));
+    }
+};
+// 格子の 8 要素（int8 の −1・0・1）→ (8g ± 1)·m（m は 15 以下の奇数）。sg = 0x80008000 なら − のずれ
+__device__ __forceinline__ void grid1(uint64_t g, float m, uint32_t sg, uint32_t* a) {
+    const __half2 m8 = __float2half2_rn(8.f * m), z = __float2half2_rn(m), c = __float2half2_rn(-1152.f);
+    const uint32_t du = *reinterpret_cast<const uint32_t*>(&z) ^ sg;
+    const __half2 dl = *reinterpret_cast<const __half2*>(&du);
+    const uint32_t w[2] = {uint32_t(g) ^ 0x80808080u, uint32_t(g >> 32) ^ 0x80808080u};  // 128 + g
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t t = __byte_perm(w[i >> 1], 0x64646464u, i & 1 ? 0x4342 : 0x4140);
+        const __half2 r = __hfma2(__hadd2(*reinterpret_cast<const __half2*>(&t), c), m8, dl);
+        a[i] = *reinterpret_cast<const uint32_t*>(&r);
+    }
+}
+__device__ __forceinline__ uint64_t gridq(const uint64_t* t, uint32_t i) { return __ldg(reinterpret_cast<const unsigned long long*>(t + i)); }
+
+template <> struct W<Q_IQ2_XXS> {
+    static constexpr int NG = 1, R = G3_R4;
+    static constexpr bool HAS_O = false;
+    struct C { uint2 q; };
+    struct S { uint32_t d; };
+    __device__ static C ldc(const uint8_t* u, int c, int lane) { return {wl8(u + c * 256 + lane * 8)}; }
+    __device__ static S lds(const uint8_t* u, int lane) { return {wl2(u + 2048 + lane * 2)}; }
+    __device__ static void deq(const C& x, uint32_t* a) {
+        const GridMul gm(float(2 * (x.q.y >> 28) + 1));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = gridq(iq2xxs_grid, (x.q.x >> (8 * l)) & 255);
+            gm.put(uint32_t(g), uint32_t(g >> 32), sgn7(x.q.y >> (7 * l)), a + 4 * l);
+        }
+    }
+    __device__ static void scale(const S& s, int c, float* sc, float& o) { sc[0] = hbits2f(s.d) * 0.125f; o = 0.f; }
+};
+
+template <> struct W<Q_IQ3_XXS> {
+    static constexpr int NG = 1, R = G3_R4;
+    static constexpr bool HAS_O = false;
+    struct C { uint2 q; uint32_t h; };
+    struct S { uint32_t d; };
+    __device__ static C ldc(const uint8_t* u, int c, int lane) { return {wl8(u + c * 256 + lane * 8), wl4(u + 2048 + c * 128 + lane * 4)}; }
+    __device__ static S lds(const uint8_t* u, int lane) { return {wl2(u + 3072 + lane * 2)}; }
+    __device__ static void deq(const C& x, uint32_t* a) {
+        const GridMul gm(float(2 * (x.h >> 28) + 1));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t w = (l < 2 ? x.q.x : x.q.y) >> (16 * (l & 1));
+            gm.put(__ldg(iq3xxs_grid + (w & 255)), __ldg(iq3xxs_grid + ((w >> 8) & 255)), sgn7(x.h >> (7 * l)), a + 4 * l);
+        }
+    }
+    __device__ static void scale(const S& s, int c, float* sc, float& o) { sc[0] = hbits2f(s.d) * 0.25f; o = 0.f; }
+};
+
+// IQ2_XS・IQ2_S の 16 要素ごとの倍率 d/8·(2n + 1)
+__device__ __forceinline__ void scale4(const uint2& v, uint32_t d, int c, float* sc) {
+    const uint32_t b = (c < 4 ? v.x : v.y) >> (8 * (c & 3));
+    const float dd = hbits2f(d) * 0.125f;
+    sc[0] = dd * float(2 * (b & 15) + 1);
+    sc[1] = dd * float(2 * ((b >> 4) & 15) + 1);
+}
+
+template <> struct W<Q_IQ2_XS> {
+    static constexpr int NG = 2, R = G3_R4;
+    static constexpr bool HAS_O = false;
+    struct C { uint2 q; };
+    struct S { uint2 sc; uint32_t d; };
+    __device__ static C ldc(const uint8_t* u, int c, int lane) { return {wl8(u + c * 256 + lane * 8)}; }
+    __device__ static S lds(const uint8_t* u, int lane) { return {wl8(u + 2048 + lane * 8), wl2(u + 2304 + lane * 2)}; }
+    __device__ static void deq(const C& x, uint32_t* a) {
+        const GridMul gm(1.f);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t w = (l < 2 ? x.q.x : x.q.y) >> (16 * (l & 1));
+            const uint64_t g = gridq(iq2xs_grid, w & 511);
+            gm.put(uint32_t(g), uint32_t(g >> 32), sgn7(w >> 9), a + 4 * l);
+        }
+    }
+    __device__ static void scale(const S& s, int c, float* sc, float& o) { scale4(s.sc, s.d, c, sc); o = 0.f; }
+};
+
+template <> struct W<Q_IQ2_S> {
+    static constexpr int NG = 2, R = G3_R4;
+    static constexpr bool HAS_O = false;
+    struct C { uint2 q; uint32_t h; };
+    struct S { uint2 sc; uint32_t d; };
+    __device__ static C ldc(const uint8_t* u, int c, int lane) { return {wl8(u + c * 256 + lane * 8), wl1(u + 2048 + c * 32 + lane)}; }
+    __device__ static S lds(const uint8_t* u, int lane) { return {wl8(u + 2304 + lane * 8), wl2(u + 2560 + lane * 2)}; }
+    __device__ static void deq(const C& x, uint32_t* a) {
+        const GridMul gm(1.f);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = gridq(iq2s_grid, ((x.q.x >> (8 * l)) & 255) | ((x.h << (8 - 2 * l)) & 0x300));
+            gm.put(uint32_t(g), uint32_t(g >> 32), x.q.y >> (8 * l), a + 4 * l);
+        }
+    }
+    __device__ static void scale(const S& s, int c, float* sc, float& o) { scale4(s.sc, s.d, c, sc); o = 0.f; }
+};
+
+template <> struct W<Q_IQ1_S> {
+    static constexpr int NG = 1, R = G3_R4;
+    static constexpr bool HAS_O = false;
+    struct C { uint32_t q, h; };
+    struct S { uint32_t d; };
+    __device__ static C ldc(const uint8_t* u, int c, int lane) { return {wl4(u + c * 128 + lane * 4), wl2(u + 1024 + c * 64 + lane * 2)}; }
+    __device__ static S lds(const uint8_t* u, int lane) { return {wl2(u + 1536 + lane * 2)}; }
+    __device__ static void deq(const C& x, uint32_t* a) {
+        const float m = float(2 * ((x.h >> 12) & 7) + 1);
+        const uint32_t sg = x.h & 0x8000 ? 0x80008000u : 0u;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) grid1(gridq(iq1s_grid, ((x.q >> (8 * l)) & 255) | (((x.h >> (3 * l)) & 7) << 8)), m, sg, a + 4 * l);
+    }
+    __device__ static void scale(const S& s, int c, float* sc, float& o) { sc[0] = hbits2f(s.d) * 0.125f; o = 0.f; }
+};
+
+template <> struct W<Q_IQ1_M> {
+    static constexpr int NG = 2, R = G3_R4;
+    static constexpr bool HAS_O = false;
+    struct C { uint32_t q, h; };
+    struct S { uint2 v; };  // uint16 × 4: 下 12 ビット = 倍率 3 ビット × 4、上 4 ビット = d（f16）の 4 分の 1
+    __device__ static C ldc(const uint8_t* u, int c, int lane) { return {wl4(u + c * 128 + lane * 4), wl2(u + 1024 + c * 64 + lane * 2)}; }
+    __device__ static S lds(const uint8_t* u, int lane) { return {wl8(u + 1536 + lane * 8)}; }
+    __device__ static void deq(const C& x, uint32_t* a) {
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t n = x.h >> (4 * l);  // 番号の上 3 ビットと、ずれの符号
+            grid1(gridq(iq1s_grid, ((x.q >> (8 * l)) & 255) | ((n & 7) << 8)), 1.f, n & 8 ? 0x80008000u : 0u, a + 4 * l);
+        }
+    }
+    __device__ static void scale(const S& s, int c, float* sc, float& o) {
+        const uint32_t d = ((s.v.x >> 12) & 0xf) | ((s.v.x >> 24) & 0xf0) | ((s.v.y >> 4) & 0xf00) | ((s.v.y >> 16) & 0xf000);
+        const uint32_t w = ((c < 4 ? s.v.x : s.v.y) >> (16 * ((c >> 1) & 1))) >> (6 * (c & 1));
+        const float dd = hbits2f(d) * 0.125f;
+        sc[0] = dd * float(2 * (w & 7) + 1);
+        sc[1] = dd * float(2 * ((w >> 3) & 7) + 1);
         o = 0.f;
     }
 };

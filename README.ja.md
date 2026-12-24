@@ -44,7 +44,9 @@ V100はvLLM >= 0.20でサポートが打ち切られており、FlashAttention 2
 | Qwen3.6-35B-A3B | `ggml-org/Qwen3.6-35B-A3B-GGUF` Q4_K_M + `mtp-Qwen3.6-35B-A3B-Q8_0` + mmproj（F16。Q8_0のmmprojは`tools/mmproj_to_f16.py`で変換） | MoE 256エキスパート top-8 + 共有エキスパート、同一のGDN/アテンションブロック、MTPヘッド |
 | Qwen4-35B-A3B | `blueqat/Qwen4-35B-A3B-Tachyon-V100` Q4_K_M（imatrix）+ MTP Q8_0 + n-gramテーブルQ8_0（Tachyon独自レイアウト、blueqatが変換） | MoE 256エキスパートtop-8 + 共有エキスパート、GDN + Qwen Sparse Attention、ハイパーコネクション（4本の残差ストリーム）、ホストRAM上のn-gram埋め込みテーブル、MTPヘッド。ビジョンは未対応 |
 
-llama.cppエコシステムの無改造GGUFを読み込みます。Qwen4は例外です: そのGGUFファイルはTachyon独自のレイアウトを使用しています（llama.cppでは読み込めません）。
+llama.cppエコシステムの無改造GGUFを読み込みます。Qwen4は例外です: そのGGUFファイルはTachyon独自のレイアウトを使用しています（llama.cppでは読み込めません）。公開されているllama.cpp用のQwen4のGGUF（`qwen4exp`。1ビット・2ビットの物を含む）は、`tools/qwen4_from_llamacpp.py`で変換できます。
+
+量子化の型はIQ1_S・IQ1_M・IQ2_XXS・IQ2_XS・IQ2_S・IQ3_XXSにも対応しています。重みはGPU上でも詰めたままの大きさです。
 
 ## Qwen4-35B-A3B
 

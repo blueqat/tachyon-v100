@@ -7,7 +7,7 @@ This page contains **no model weights**; it tells you which files to use and wha
 ## Weights
 
 The GGUF files are converted by blueqat from the upstream bf16 safetensors and published on Hugging Face.
-They use Tachyon's own tensor layout (architecture `qwen4moe`), so llama.cpp cannot load them; Tachyon in turn does not read llama.cpp's `qwen4exp` GGUF for this architecture.
+They use Tachyon's own tensor layout (architecture `qwen4moe`), so llama.cpp cannot load them; Tachyon in turn does not read llama.cpp's `qwen4exp` GGUF directly; `tools/qwen4_from_llamacpp.py` converts it (see [Low-bit files](#low-bit-files)).
 The Q4_K and Q6_K tensors use an importance matrix collected with `tools/qwen4_imatrix.py`; the calibration text was 65,536 tokens from the public [blueqat-tutorials](https://github.com/blueqat/blueqat-tutorials) repository (Japanese and English quantum-computing tutorials and their code).
 
 | File | Bytes | sha256 | Use |
@@ -75,6 +75,31 @@ CUDA_VISIBLE_DEVICES= python3 tools/ref_qwen4.py --src <upstream> --cases golden
 ```
 
 Run each tool with `-h` for all options.
+
+## Low-bit files
+
+`tools/qwen4_from_llamacpp.py` turns a public llama.cpp GGUF of Qwen4-35B-A3B into Tachyon's layout (CPU only, about one minute).
+The experts, embedding, lm_head and attention matrices are copied byte for byte; only some small matrices are rewritten as Q8_0 or F32.
+The n-gram table, the MTP head and the tokenizer files are the ones from [Weights](#weights).
+
+```sh
+huggingface-cli download unsloth/Qwen4-35B-A3B-GGUF UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf --local-dir weights/qwen4-unsloth
+python3 tools/qwen4_from_llamacpp.py --src weights/qwen4-unsloth/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf \
+  --out weights/qwen4/Qwen4-35B-A3B-UD-IQ2_XXS.gguf
+```
+
+The second part of the split file is the n-gram table and is not needed.
+
+Measured with our own small auto-graded set (55 questions in Japanese: arithmetic, quantum computing, logic, instruction following; thinking off, 3 runs each).
+It is a rough guide, not a standard benchmark:
+
+| | UD-IQ1_S | UD-IQ2_XXS | Q4_K_M (published file) |
+|---|---|---|---|
+| Converted main file | 8.67 GiB | 10.65 GiB | 19.39 GiB |
+| Correct answers | 122 / 165 | 133 / 165 | 151 / 165 |
+| GPU memory of the process (32K-token KV cache, 4 sequences, MTP) | 13.8 GiB | 15.8 GiB | not measured with these settings |
+
+The low-bit files save memory and lose accuracy, most visibly on multi-step calculation. Single-user decode speed is in the same range as Q4_K_M.
 
 Changes from the upstream weights: conversion to GGUF, quantization, reordering of the Gated DeltaNet value heads, `(1 + w)` RMSNorm weights stored as `w + 1`, and the fused expert `gate_up_proj` split into gate and up.
 

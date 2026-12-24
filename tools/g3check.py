@@ -7,6 +7,7 @@ Rust の target/release/g3check が GGUF から名前で重みを取り、GPU �
   CUDA_VISIBLE_DEVICES=0 .venv/bin/python tools/g3check.py multi    … 同じ x の行列（qkv・gate・alpha・beta など）を 1 回で
   CUDA_VISIBLE_DEVICES=0 .venv/bin/python tools/g3check.py slices   … 半端な形 × wk の決め打ち × 足し込み（k の切れ方の確かめ）
   CUDA_VISIBLE_DEVICES=0 .venv/bin/python tools/g3check.py all      … 上の 5 つ（と、GPU を使わない起動の形の確かめ）
+  CUDA_VISIBLE_DEVICES=0 .venv/bin/python tools/g3check.py types    … G3_GGUF の中から格子の型を 1 本ずつ選んで deq・gemv・swiglu・slices
 --quick で数を減らす。重みは G3_GGUF（既定 weights/q38-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf）
 足し込みは既定で「決まった順」（INFER_G3_DET=1）: 4 回くり返した答えがビットまで同じことも確かめる。
 INFER_G3_DET=0 で atomicAdd の道（答えの誤差だけ見る）
@@ -27,7 +28,8 @@ BIN = os.environ.get("G3_BIN", str(ROOT / "target/release/g3check"))
 GGUF = os.environ.get("G3_GGUF", os.path.join(os.environ.get("TACHYON_WEIGHTS", "weights"), "q38-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf"))
 # 型 → (1 ブロックの要素数, バイト数)
 TYPE_SIZE = {"Q8_0": (32, 34), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210), "IQ4_NL": (32, 18),
-             "IQ4_XS": (256, 136), "Q3_K": (256, 110), "IQ3_S": (256, 110)}
+             "IQ4_XS": (256, 136), "Q3_K": (256, 110), "IQ3_S": (256, 110), "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74),
+             "IQ3_XXS": (256, 98), "IQ1_S": (256, 50), "IQ2_S": (256, 82), "IQ1_M": (256, 56)}
 
 # 確かめるテンソル（全部の型・形を通す）
 CASES = [
@@ -195,6 +197,25 @@ def cmd_slices(cases, Bs, wks=(0, 2, 4, 8)):
     return ok
 
 
+def cmd_types(quick, Bs):
+    """ファイルにある格子の型（1〜3 ビット）を 1 本ずつ。gate と up が同じ型の層は swiglu も"""
+    low = ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS")
+    first, pairs = {}, {}
+    for name, (_, typ, k, n) in tensors().items():
+        if typ in low:
+            first.setdefault((typ, k), name)
+            if "ffn_gate_exps" in name and tensors()[name.replace("gate", "up")][1] == typ:
+                pairs.setdefault(typ, name)
+    print("型:", {t: sum(v[1] == t for v in tensors().values()) for t in low}, flush=True)
+    names = list(first.values())
+    if not names:
+        return False
+    ok = cmd_deq(names)
+    ok &= cmd_gemv(names, Bs)
+    ok &= cmd_swiglu(list(pairs.values()), Bs)
+    return ok & cmd_slices([(v, k if k < 1024 else k - 256, 1000) for (_, k), v in first.items()], [10, 17] if quick else SLICE_BS)
+
+
 def cmd_plan():
     """起動の形（k の切れ方）を全部の形で（GPU は使わない）"""
     r = subprocess.run([BIN, "plan"], capture_output=True, text=True, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
@@ -208,7 +229,8 @@ def cmd_swiglu(pairs, Bs):
     with tempfile.TemporaryDirectory(dir=ROOT) as d:
         tmp = Path(d)
         for layer in pairs:
-            g, u = f"blk.{layer}.ffn_gate.weight", f"blk.{layer}.ffn_up.weight"
+            g = layer if isinstance(layer, str) else f"blk.{layer}.ffn_gate.weight"
+            u = g.replace("gate", "up")
             _, tg, k, n = tensors()[g]
             tu = tensors()[u][1]
             ws = windows(n)
@@ -287,7 +309,9 @@ if __name__ == "__main__":
     if cmd in ("slices", "all"):
         ok &= cmd_plan()
         ok &= cmd_slices(SLICES[:3] + SLICES[-1:] if quick else SLICES, [10, 12, 17, 32] if quick else SLICE_BS)
-    if cmd not in ("deq", "gemv", "swiglu", "multi", "slices", "all"):
+    if cmd == "types":
+        ok &= cmd_types(quick, Bs)
+    if cmd not in ("types", "deq", "gemv", "swiglu", "multi", "slices", "all"):
         print(__doc__)
         sys.exit(2)
     print("全部 OK" if ok else "⛔ NG あり")

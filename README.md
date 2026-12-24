@@ -9,6 +9,11 @@ A from-scratch LLM inference engine in Rust with hand-written CUDA kernels for N
 Research preview. Current release: **Tachyon V100 Qwen4** (adds Qwen4-35B-A3B, see [Qwen4-35B-A3B](#qwen4-35b-a3b)).
 Previous release: Tachyon V100 Loop (looped-transformer models, see [Loop models](#loop-models-tachyon-v100-loop)).
 
+### Added on 2026-12-24: low-bit GGUF
+
+- 1-bit and 2-bit GGUF types: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS (GEMV, prefill GEMM and MoE paths)
+- `tools/qwen4_from_llamacpp.py`: converts public llama.cpp Qwen4-35B-A3B GGUF files to Tachyon's layout without requantizing the experts
+
 ### Changes in Tachyon V100 Qwen4
 
 - Qwen4-35B-A3B (`qwen4moe`): hyper-connections (4 residual streams with gated residuals), Qwen Sparse Attention (an indexer selects 512 blocks of 4 tokens;
@@ -46,7 +51,9 @@ Per-model pages with download commands, benchmarks and license notes: [docs/mode
 | Qwen3.6-35B-A3B | `ggml-org/Qwen3.6-35B-A3B-GGUF` Q4_K_M + `mtp-Qwen3.6-35B-A3B-Q8_0` + mmproj (F16; Q8_0 mmproj converted with `tools/mmproj_to_f16.py`) | MoE 256 experts top-8 + shared expert, same GDN/attention blocks, MTP head |
 | Qwen4-35B-A3B | `blueqat/Qwen4-35B-A3B-Tachyon-V100` Q4_K_M (imatrix) + MTP Q8_0 + n-gram table Q8_0 (Tachyon's own layout, converted by blueqat) | MoE 256 experts top-8 + shared expert, GDN + Qwen Sparse Attention, hyper-connections (4 residual streams), n-gram embedding table in host RAM, MTP head. No vision yet |
 
-Reads unmodified GGUF from the llama.cpp ecosystem. Qwen4 is the exception: its GGUF files use Tachyon's own layout (llama.cpp cannot load them).
+Reads unmodified GGUF from the llama.cpp ecosystem. Qwen4 is the exception: its GGUF files use Tachyon's own layout (llama.cpp cannot load them). `tools/qwen4_from_llamacpp.py` converts public llama.cpp Qwen4 GGUF files (`qwen4exp`) to it, including the 1-bit and 2-bit ones.
+
+Quantization types include IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS; their weights stay in the packed size on the GPU.
 
 ## Qwen4-35B-A3B
 

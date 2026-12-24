@@ -1,6 +1,7 @@
 //! プレフィルの GEMM（kernels/gemmg3.cu。g3 の並びの重みを直接読む）の答え合わせと速さ。重みは GGUF から名前で取る。
 //!
 //!   pfcheck check <gguf> [--only 正規表現] [--m 1,16,37,...]  … 型ごと × M × タイルの組 × 書き出し（f32・f16・足し込み）・SwiGLU・multi・上下（XL）
+//!   pfcheck types <gguf> [--m ..]                            … ファイルの中の格子の型（IQ1・IQ2・IQ3_XXS）を 1 本ずつ選んで check と同じことをする
 //!   pfcheck bench <gguf> [--m 16,32,...] [--shape 名前]       … 形 × M の時間・TFLOPS。g3 の GEMV（M ≤ 32）・前の道（fp16 に戻して F16 の GEMM）とも
 //!
 //! 手本は g3 の並びを f32 に戻した重み（infer_g3_dequant。gguf-py の dequantize とビットまで同じ、g3check deq）と X の f64 の内積。
@@ -247,6 +248,19 @@ fn make_x(m: usize, k: usize, seed: u64) -> Xs {
     Xs { x16: h2d_u16(&hi), lo16: h2d_u16(&lo), xr, xf }
 }
 
+/// 格子の型ごとに 1 本（いちばん小さい物）
+fn grid_tensors(g: &Model) -> Vec<(String, usize)> {
+    let mut v: Vec<(String, usize)> = vec![];
+    for t in ["IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS"] {
+        let best = g.tensors.iter().map(|x| g.tensor(&x.name)).filter(|x| x.qtype.is_some() && x.type_name() == t).min_by_key(|x| x.n_elems());
+        if let Some(x) = best {
+            v.push((x.name.to_string(), 640));
+        }
+    }
+    assert!(!v.is_empty(), "格子の型が 1 本も無い");
+    v
+}
+
 fn check(a: &Args) -> bool {
     let gdef = tachyon_v100::weights_path(GGUF);
     let path = a.pos.get(1).map(|s| s.as_str()).unwrap_or(&gdef);
@@ -275,6 +289,9 @@ fn check(a: &Args) -> bool {
         ("blk.0.ffn_up.weight", 1000),   // Q3_K → Q6_K
         ("blk.14.ffn_down.weight", 600), // IQ3_S → Q6_K
     ];
+    let types = a.pos.first().map(|s| s == "types").unwrap_or(false);
+    let grid = if types { grid_tensors(&g) } else { vec![] };
+    let singles: Vec<(&str, usize)> = if types { grid.iter().map(|(n, r)| (n.as_str(), *r)).collect() } else { singles.to_vec() };
     for (name, rows) in singles {
         if only.as_ref().map(|o| !name.contains(o.as_str())).unwrap_or(false) {
             continue;
@@ -318,6 +335,7 @@ fn check(a: &Args) -> bool {
     // SwiGLU（型の違う組・同じ組・Q3_K）
     let pairs = [("blk.3.ffn_gate.weight", "blk.3.ffn_up.weight", 778), ("blk.1.ffn_gate.weight", "blk.1.ffn_up.weight", 640),
                  ("blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", 334)];
+    let pairs: Vec<(&str, &str, usize)> = if types { grid.iter().map(|(n, _)| (n.as_str(), n.as_str(), 334)).collect() } else { pairs.to_vec() };
     for (gn, un, rows) in pairs {
         if only.as_ref().map(|o| !gn.contains(o.as_str()) && !o.contains("swiglu")).unwrap_or(false) {
             continue;
@@ -339,7 +357,7 @@ fn check(a: &Args) -> bool {
         }
     }
     // multi（行列の境がブロックの中に来る形）: qkv 1000 行・z 334 行（ldy は偶数の決まり）・α・β
-    if only.as_ref().map(|o| o.contains("multi")).unwrap_or(true) {
+    if !types && only.as_ref().map(|o| o.contains("multi")).unwrap_or(true) {
         let names = [("blk.0.attn_qkv.weight", 1000), ("blk.0.attn_gate.weight", 334), ("blk.0.ssm_alpha.weight", 48), ("blk.0.ssm_beta.weight", 48)];
         let ws: Vec<G3> = names.iter().map(|(n, r)| repack(&g.tensor(n), *r)).collect();
         let wfs: Vec<Vec<f32>> = ws.iter().map(deq_f32).collect();
@@ -372,7 +390,7 @@ fn check(a: &Args) -> bool {
     }
     // 毎回同じか（同じ入力で 3 回）
     {
-        let w = repack(&g.tensor("blk.3.ffn_down.weight"), 5120);
+        let w = repack(&g.tensor(if types { grid[0].0.as_str() } else { "blk.3.ffn_down.weight" }), 5120);
         let m = 300;
         let xs = make_x(m, w.k, 5);
         let mut first: Option<Vec<f32>> = None;
@@ -578,14 +596,14 @@ fn bench(a: &Args) {
 fn main() {
     let a = Args::parse();
     match a.pos.first().map(|s| s.as_str()) {
-        Some("check") => {
+        Some("check") | Some("types") => {
             if !check(&a) {
                 std::process::exit(1);
             }
         }
         Some("bench") => bench(&a),
         _ => {
-            eprintln!("使い方: pfcheck check|bench [gguf] [--m ..] [--only ..] [--shape ..]");
+            eprintln!("使い方: pfcheck check|types|bench [gguf] [--m ..] [--only ..] [--shape ..]");
             std::process::exit(2);
         }
     }

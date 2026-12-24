@@ -469,7 +469,8 @@ __global__ void nonfinite_kernel(const float* __restrict__ x, int64_t n, int* __
 }  // namespace
 
 #define M_EMBED_TYPES(X) X(Q_F32) X(Q_F16) X(Q_Q8_0) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_IQ4_NL) X(Q_IQ4_XS) X(Q_Q3_K)
-#define M_G3_TYPES(X) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_Q8_0) X(Q_IQ4_NL) X(Q_IQ4_XS)
+#define M_G3_TYPES(X) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_Q8_0) X(Q_IQ4_NL) X(Q_IQ4_XS) \
+    X(Q_IQ2_XXS) X(Q_IQ2_XS) X(Q_IQ3_XXS) X(Q_IQ2_S) X(Q_IQ1_S) X(Q_IQ1_M)
 
 extern "C" {
 

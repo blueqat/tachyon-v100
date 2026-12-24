@@ -172,6 +172,27 @@ __global__ void repack_kernel(const uint8_t* __restrict__ src, uint8_t* __restri
         }
         const uint4 hd = real ? make_uint4(rd32(b), rd32(b + 4), rd32(b + 8), rd32(b + 12)) : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(o + (T == Q_Q4_K ? 4096 : 5120) + slot * 16) = hd;
+    } else if (is_grid(T)) {
+        // 1 つの単位（GGUF の 1 ブロック）の中の位置: 番号 qo・上のビットや符号 ho・倍率 so・d
+        const uint8_t* b = s + u * qtype_row_bytes(T, UK);
+        for (int c = 0; c < 8; ++c) {
+            if (T == Q_IQ1_S || T == Q_IQ1_M) {
+                const int qo = T == Q_IQ1_S ? 2 : 0, ho = qo + 32;
+                *reinterpret_cast<uint32_t*>(o + c * 128 + slot * 4) = real ? rd32(b + qo + 4 * c) : 0;
+                *reinterpret_cast<uint16_t*>(o + 1024 + c * 64 + slot * 2) = real ? rd16(b + ho + 2 * c) : 0;
+            } else if (T == Q_IQ2_S) {
+                *reinterpret_cast<uint2*>(o + c * 256 + slot * 8) = real ? make_uint2(rd32(b + 2 + 4 * c), rd32(b + 34 + 4 * c)) : make_uint2(0, 0);
+                o[2048 + c * 32 + slot] = real ? b[66 + c] : 0;
+            } else {
+                *reinterpret_cast<uint2*>(o + c * 256 + slot * 8) = real ? make_uint2(rd32(b + 2 + 8 * c), rd32(b + 6 + 8 * c)) : make_uint2(0, 0);
+                if (T == Q_IQ3_XXS) *reinterpret_cast<uint32_t*>(o + 2048 + c * 128 + slot * 4) = real ? rd32(b + 66 + 4 * c) : 0;
+            }
+        }
+        if (T == Q_IQ2_XS || T == Q_IQ2_S || T == Q_IQ1_M) {
+            const int so = T == Q_IQ2_XS ? 66 : T == Q_IQ2_S ? 74 : 48, po = T == Q_IQ2_XS ? 2048 : T == Q_IQ2_S ? 2304 : 1536;
+            *reinterpret_cast<uint2*>(o + po + slot * 8) = real ? make_uint2(rd32(b + so), rd32(b + so + 4)) : make_uint2(0, 0);
+        }
+        if (T != Q_IQ1_M) *reinterpret_cast<uint16_t*>(o + unit_bytes(P) - 64 + slot * 2) = real ? rd16(b) : 0;
     } else {  // Q6_K（Q6_K・Q3_K・IQ3_S から）
         const uint8_t* b = s + u * (T == Q_Q6_K ? 210 : 110);
         for (int c = 0; c < 8; ++c) {
@@ -488,6 +509,12 @@ __device__ __forceinline__ void warp_run_any(int type, const uint8_t* tile, bool
         case Q_Q8_0: RUN(Q_Q8_0); break;
         case Q_IQ4_NL: RUN(Q_IQ4_NL); break;
         case Q_IQ4_XS: RUN(Q_IQ4_XS); break;
+        case Q_IQ2_XXS: RUN(Q_IQ2_XXS); break;
+        case Q_IQ2_XS: RUN(Q_IQ2_XS); break;
+        case Q_IQ3_XXS: RUN(Q_IQ3_XXS); break;
+        case Q_IQ2_S: RUN(Q_IQ2_S); break;
+        case Q_IQ1_S: RUN(Q_IQ1_S); break;
+        case Q_IQ1_M: RUN(Q_IQ1_M); break;
     }
 #undef RUN
 }
@@ -861,8 +888,10 @@ void launch_moe_nb(const Job& jb, const MoeJobs& mj, dim3 grid, int smem, cudaSt
 
 }  // namespace
 
-#define G3_SRC_TYPES(X) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_Q8_0) X(Q_IQ4_NL) X(Q_IQ4_XS) X(Q_Q3_K) X(Q_IQ3_S)
-#define G3_TYPES(X) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_Q8_0) X(Q_IQ4_NL) X(Q_IQ4_XS)
+#define G3_SRC_TYPES(X) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_Q8_0) X(Q_IQ4_NL) X(Q_IQ4_XS) X(Q_Q3_K) X(Q_IQ3_S) \
+    X(Q_IQ2_XXS) X(Q_IQ2_XS) X(Q_IQ3_XXS) X(Q_IQ2_S) X(Q_IQ1_S) X(Q_IQ1_M)
+#define G3_TYPES(X) X(Q_Q4_K) X(Q_Q5_K) X(Q_Q6_K) X(Q_Q8_0) X(Q_IQ4_NL) X(Q_IQ4_XS) \
+    X(Q_IQ2_XXS) X(Q_IQ2_XS) X(Q_IQ3_XXS) X(Q_IQ2_S) X(Q_IQ1_S) X(Q_IQ1_M)
 
 extern "C" {
 

@@ -93,7 +93,7 @@ __device__ __forceinline__ void deq_scaled(const typename W<T>::C& c, const type
 #pragma unroll
     for (int i = 0; i < 16; ++i) {
         const int g = WT::NG == 2 ? i >> 3 : 0;
-        if (WT::HAS_O || G3G_F32ALL) {
+        if (WT::HAS_O || is_grid(T) || G3G_F32ALL) {
             const float2 f = __half22float2(u2h2(a[i]));
             o16[i] = pack2(fmaf(sc[g], f.x, o), fmaf(sc[g], f.y, o));
         } else {
@@ -295,6 +295,7 @@ __global__ void __launch_bounds__(NTH, 1) g3gemm_kernel(const __grid_constant__ 
 #define CASE(T) \
     case T: mainloop<C, T, XL, A>(a, sm, warp, lane, tp, tv, m0, mr, brow, acc); break;
         CASE(Q_Q4_K) CASE(Q_Q5_K) CASE(Q_Q6_K) CASE(Q_Q8_0) CASE(Q_IQ4_NL) CASE(Q_IQ4_XS)
+        CASE(Q_IQ2_XXS) CASE(Q_IQ2_XS) CASE(Q_IQ3_XXS) CASE(Q_IQ2_S) CASE(Q_IQ1_S) CASE(Q_IQ1_M)
 #undef CASE
     }
 
